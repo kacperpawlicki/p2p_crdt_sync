@@ -1,0 +1,18 @@
+name: p2p_crdt_sync_ble
+description: Bluetooth Low Energy transport for p2p_crdt_sync, letting Android and iOS devices synchronize directly, without any network infrastructure.
+version: 0.0.1
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.38.0"
+
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+# Windows scripts need CRLF line endings to run.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.jar binary

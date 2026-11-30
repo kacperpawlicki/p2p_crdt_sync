@@ -1,0 +1,8 @@
+name: p2p_crdt_sync_workspace
+publish_to: none
+environment:
+  sdk: ^3.10.0
+workspace:
+  - packages/p2p_crdt_sync
+  - packages/p2p_crdt_sync_ble
+  - apps/demo

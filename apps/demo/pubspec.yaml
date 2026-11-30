@@ -1,0 +1,21 @@
+name: p2p_crdt_sync_demo
+description: Demo app for p2p_crdt_sync, a shared list synchronized directly between nearby phones.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.0
+
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
