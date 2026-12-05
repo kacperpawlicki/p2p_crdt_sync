@@ -2,7 +2,8 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:p2p_crdt_sync/src/data/change_tracking/replica_id.dart';
-import 'package:p2p_crdt_sync/src/sync/sync_reply.dart';
+import 'package:p2p_crdt_sync/src/sync/protocol/message_codec.dart';
+import 'package:p2p_crdt_sync/src/sync/protocol/sync_message.dart';
 import 'package:test/test.dart';
 
 import 'helpers/document_generator.dart';
@@ -78,21 +79,27 @@ void runCase(Random random, Totals totals) {
       return false;
     }
     final reply = answerer.replyTo(asker.summary());
+    var sentAnything = true;
     switch (reply) {
-      case NothingToSend():
-        break;
-      case SendDeltas():
-        totals.deltaReplies++;
-        expect(
-          mergeAll(asker.state, reply.deltas),
-          asker.state.merge(answerer.state),
-          reason: 'delta reply: $description',
-        );
-      case SendFullState():
+      case DeltasMessage():
+        if (reply.deltas.isEmpty) {
+          sentAnything = false;
+        } else {
+          totals.deltaReplies++;
+          expect(
+            mergeAll(asker.state, reply.deltas),
+            asker.state.merge(answerer.state),
+            reason: 'delta reply: $description',
+          );
+        }
+      case FullStateMessage():
         totals.fullStateReplies++;
+      case HelloMessage():
+      case SummaryMessage():
+        fail('Not a reply: $reply');
     }
-    send(asker, encodeReply(reply), faults);
-    return reply is! NothingToSend;
+    send(asker, encodeMessage(reply), faults);
+    return sentAnything;
   }
 
   bool meet(Device a, Device b, Faults faults) {
