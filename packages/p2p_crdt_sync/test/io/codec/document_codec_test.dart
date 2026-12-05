@@ -1,4 +1,3 @@
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:p2p_crdt_sync/src/data/change_tracking/dot.dart';
@@ -13,6 +12,7 @@ import 'package:p2p_crdt_sync/src/data/document/document.dart';
 import 'package:test/test.dart';
 
 import '../../helpers/document_generator.dart';
+import '../../helpers/malformed_bytes.dart';
 import '../../helpers/seeds.dart';
 
 /// Writes a context holding [dots], followed by [writeFields].
@@ -27,19 +27,6 @@ Uint8List documentBytes(
     ..writeDotContext(context, table);
   writeFields(writer, table);
   return writer.takeBytes();
-}
-
-List<int> randomBytes(Random random) => [
-  for (var i = random.nextInt(40); i > 0; i--) random.nextInt(256),
-];
-
-List<int> truncated(Random random, List<int> bytes) =>
-    bytes.sublist(0, random.nextInt(bytes.length));
-
-List<int> corrupted(Random random, List<int> bytes) {
-  final copy = bytes.toList();
-  copy[random.nextInt(copy.length)] = random.nextInt(256);
-  return copy;
 }
 
 int occurrences(List<int> bytes, List<int> pattern) {

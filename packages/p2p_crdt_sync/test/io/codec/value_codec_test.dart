@@ -1,4 +1,3 @@
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:p2p_crdt_sync/src/io/codec/byte_reader.dart';
@@ -8,6 +7,7 @@ import 'package:p2p_crdt_sync/src/data/crdt/value.dart';
 import 'package:test/test.dart';
 
 import '../../helpers/generators.dart';
+import '../../helpers/malformed_bytes.dart';
 import '../../helpers/seeds.dart';
 
 Uint8List encode(Value value) => (ByteWriter()..writeValue(value)).takeBytes();
@@ -65,8 +65,8 @@ void main() {
           0 => [
             for (var i = random.nextInt(12); i > 0; i--) random.nextInt(256),
           ],
-          1 => _truncated(random, encode(randomValue(random))),
-          2 => _corrupted(random, encode(randomValue(random))),
+          1 => truncated(random, encode(randomValue(random))),
+          2 => corrupted(random, encode(randomValue(random))),
           _ => [...encode(randomValue(random)), random.nextInt(256)],
         };
 
@@ -82,12 +82,3 @@ void main() {
 
 bool _equalBytes(List<int> left, List<int> right) =>
     left.join(',') == right.join(',');
-
-List<int> _truncated(Random random, List<int> bytes) =>
-    bytes.sublist(0, random.nextInt(bytes.length));
-
-List<int> _corrupted(Random random, List<int> bytes) {
-  final copy = bytes.toList();
-  copy[random.nextInt(copy.length)] = random.nextInt(256);
-  return copy;
-}

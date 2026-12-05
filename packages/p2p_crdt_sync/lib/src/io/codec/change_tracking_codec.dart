@@ -43,10 +43,12 @@ final class ReplicaTable {
 }
 
 extension ChangeTrackingWriting on ByteWriter {
+  void writeReplicaId(ReplicaId replica) => writeFixed64(replica.value);
+
   void writeReplicaTable(ReplicaTable table) {
     writeUnsigned(table.replicas.length);
     for (final replica in table.replicas) {
-      writeFixed64(replica.value);
+      writeReplicaId(replica);
     }
   }
 
@@ -76,16 +78,21 @@ extension ChangeTrackingWriting on ByteWriter {
 }
 
 extension ChangeTrackingReading on ByteReader {
+  ReplicaId readReplicaId() {
+    final start = offset;
+    final value = readFixed64();
+    if (value < 0) {
+      throw FormatException('Negative replica identifier', null, start);
+    }
+    return ReplicaId(value);
+  }
+
   ReplicaTable readReplicaTable() {
     final count = readUnsigned();
     final replicas = <ReplicaId>[];
     for (var i = 0; i < count; i++) {
       final start = offset;
-      final value = readFixed64();
-      if (value < 0) {
-        throw FormatException('Negative replica identifier', null, start);
-      }
-      final replica = ReplicaId(value);
+      final replica = readReplicaId();
       if (replicas.contains(replica)) {
         throw FormatException('Repeated replica $replica', null, start);
       }
