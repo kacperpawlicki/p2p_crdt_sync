@@ -8,6 +8,8 @@ import 'package:p2p_crdt_sync/src/io/transport/nearby_endpoint.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport_id.dart';
 import 'package:test/test.dart';
 
+import '../../helpers/seeds.dart';
+
 const firstGroup = TransportId('group-1');
 const secondGroup = TransportId('group-2');
 
@@ -270,4 +272,119 @@ void main() {
       expect(await a.incoming.toList(), isEmpty);
     });
   });
+
+  group('faults', () {
+    test('delays keep every message and its order', () async {
+      await forAllSeedsAsync(count: 200, (random) async {
+        final network = InMemoryNetwork.unreliable(
+          random,
+          breakChance: 0,
+          maxDelay: 5,
+        );
+        final pair = await connectedPair(network);
+        final receivedByRemote = receivedFrom(pair.remote);
+        final receivedByLocal = receivedFrom(pair.local);
+
+        for (var i = 0; i < 10; i++) {
+          await pair.local.send(bytes([i]));
+          await pair.remote.send(bytes([100 + i]));
+        }
+        await pumpEventQueue();
+
+        expect(receivedByRemote, [
+          for (var i = 0; i < 10; i++) bytes([i]),
+        ]);
+        expect(receivedByLocal, [
+          for (var i = 0; i < 10; i++) bytes([100 + i]),
+        ]);
+      });
+    });
+
+    test('a break loses only the last messages', () async {
+      var seedsWithBreak = 0;
+      var seedsWithLostMessages = 0;
+
+      await forAllSeedsAsync(count: 200, (random) async {
+        final network = InMemoryNetwork.unreliable(
+          random,
+          breakChance: 0.1,
+          maxDelay: 5,
+        );
+        final pair = await connectedPair(network);
+        final received = receivedFrom(pair.remote);
+        final sent = <Uint8List>[];
+
+        try {
+          for (var i = 0; i < 20; i++) {
+            final message = bytes([i]);
+            await pair.local.send(message);
+            sent.add(message);
+          }
+        } on ConnectionClosedException {
+          seedsWithBreak++;
+          await pair.local.done;
+          await pair.remote.done;
+        }
+        await pumpEventQueue();
+
+        expect(received.length, lessThanOrEqualTo(sent.length));
+        expect(received, sent.sublist(0, received.length));
+        if (received.length < sent.length) seedsWithLostMessages++;
+      });
+
+      expect(seedsWithBreak, greaterThan(0));
+      expect(seedsWithLostMessages, greaterThan(0));
+    });
+
+    test('closing loses only the messages still on their way', () async {
+      var seedsWithLostMessages = 0;
+
+      await forAllSeedsAsync(count: 200, (random) async {
+        final network = InMemoryNetwork.unreliable(
+          random,
+          breakChance: 0,
+          maxDelay: 5,
+        );
+        final pair = await connectedPair(network);
+        final received = receivedFrom(pair.remote);
+        final sent = [
+          for (var i = 0; i < 20; i++) bytes([i]),
+        ];
+
+        for (final message in sent) {
+          await pair.local.send(message);
+        }
+        await pair.local.close();
+        await pumpEventQueue();
+
+        expect(received, sent.sublist(0, received.length));
+        if (received.length < sent.length) seedsWithLostMessages++;
+      });
+
+      expect(seedsWithLostMessages, greaterThan(0));
+    });
+  });
+}
+
+final class ConnectedPair {
+  final Connection local;
+  final Connection remote;
+
+  ConnectedPair(this.local, this.remote);
+}
+
+Future<ConnectedPair> connectedPair(InMemoryNetwork network) async {
+  final a = InMemoryTransport(network, address: 'a');
+  final b = InMemoryTransport(network, address: 'b');
+  await a.start(advertiseAs: firstGroup);
+  await b.start(advertiseAs: firstGroup);
+  final local = await a.connect(const NearbyEndpoint('b'));
+  final remote = await b.incoming.first;
+  return ConnectedPair(local, remote);
+}
+
+List<Uint8List> receivedFrom(Connection connection) {
+  final received = <Uint8List>[];
+  connection.messages.listen((message) => received.add(message));
+  return received;
 }

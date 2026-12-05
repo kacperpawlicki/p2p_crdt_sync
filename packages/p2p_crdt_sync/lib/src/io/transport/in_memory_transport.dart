@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'connection.dart';
@@ -9,9 +10,31 @@ import 'transport.dart';
 import 'transport_id.dart';
 
 /// A simulated radio range for tests. Transports on the same network can find
-/// and connect to each other, like phones lying next to each other.
+/// and connect to each other, like phones lying next to each other. An
+/// unreliable network also simulates a poor link: connections break and
+/// messages arrive late.
 final class InMemoryNetwork {
+  /// The chance that sending a message breaks the connection.
+  final double breakChance;
+
+  /// The longest delay of a message, in turns of the event loop.
+  final int maxDelay;
+
+  final Random _random;
   final Map<String, InMemoryTransport> _transports = {};
+
+  // With no faults, the random numbers change nothing.
+  InMemoryNetwork() : breakChance = 0, maxDelay = 0, _random = Random(0);
+
+  InMemoryNetwork.unreliable(
+    this._random, {
+    required this.breakChance,
+    required this.maxDelay,
+  });
+
+  bool _breaksNow() => _random.nextDouble() < breakChance;
+
+  int _nextDelay() => _random.nextInt(maxDelay + 1);
 }
 
 /// A simulated [Transport] for tests. It behaves like a real transport, but
@@ -82,8 +105,8 @@ final class InMemoryTransport implements Transport {
       throw ConnectionFailedException('$endpoint reached its connection limit');
     }
 
-    final mine = _InMemoryConnection(maxMessageSize);
-    final theirs = _InMemoryConnection(other.maxMessageSize);
+    final mine = _InMemoryConnection(_network, maxMessageSize);
+    final theirs = _InMemoryConnection(_network, other.maxMessageSize);
     mine._peer = theirs;
     theirs._peer = mine;
     _connections.add(mine);
@@ -113,12 +136,14 @@ final class InMemoryTransport implements Transport {
 /// One end of a connection. A connection is a pair of these, one for each
 /// transport, and each end sends to the other.
 final class _InMemoryConnection implements Connection {
+  final InMemoryNetwork _network;
   final int _maxMessageSize;
   late final _InMemoryConnection _peer;
   final _messages = StreamController<Uint8List>();
   final _done = Completer<void>();
+  final List<Uint8List> _inFlight = [];
 
-  _InMemoryConnection(this._maxMessageSize);
+  _InMemoryConnection(this._network, this._maxMessageSize);
 
   bool get _isClosed => _done.isCompleted;
 
@@ -134,7 +159,12 @@ final class _InMemoryConnection implements Connection {
     if (message.length > _maxMessageSize) {
       throw ArgumentError('Longer than $_maxMessageSize bytes', 'message');
     }
-    _peer._messages.add(message);
+    if (_network._breaksNow()) {
+      await close();
+      throw const ConnectionClosedException();
+    }
+    _peer._inFlight.add(message);
+    unawaited(_peer._deliverOneAfter(_network._nextDelay()));
   }
 
   @override
@@ -143,8 +173,19 @@ final class _InMemoryConnection implements Connection {
     _peer._closeEnd();
   }
 
+  Future<void> _deliverOneAfter(int turns) async {
+    for (var i = 0; i < turns; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    // The oldest message goes first, so delays never change the order.
+    if (_inFlight.isNotEmpty) {
+      _messages.add(_inFlight.removeAt(0));
+    }
+  }
+
   void _closeEnd() {
     if (_isClosed) return;
+    _inFlight.clear();
     _messages.close();
     _done.complete();
   }
