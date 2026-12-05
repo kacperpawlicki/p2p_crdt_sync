@@ -8,6 +8,7 @@ import 'package:p2p_crdt_sync/src/io/transport/nearby_endpoint.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport_id.dart';
 import 'package:test/test.dart';
 
+import '../../helpers/connected_pair.dart';
 import '../../helpers/seeds.dart';
 
 const firstGroup = TransportId('group-1');
@@ -364,23 +365,6 @@ void main() {
       expect(seedsWithLostMessages, greaterThan(0));
     });
   });
-}
-
-final class ConnectedPair {
-  final Connection local;
-  final Connection remote;
-
-  ConnectedPair(this.local, this.remote);
-}
-
-Future<ConnectedPair> connectedPair(InMemoryNetwork network) async {
-  final a = InMemoryTransport(network, address: 'a');
-  final b = InMemoryTransport(network, address: 'b');
-  await a.start(advertiseAs: firstGroup);
-  await b.start(advertiseAs: firstGroup);
-  final local = await a.connect(const NearbyEndpoint('b'));
-  final remote = await b.incoming.first;
-  return ConnectedPair(local, remote);
 }
 
 List<Uint8List> receivedFrom(Connection connection) {
