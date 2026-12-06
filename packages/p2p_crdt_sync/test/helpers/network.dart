@@ -6,6 +6,7 @@ import 'package:p2p_crdt_sync/src/data/change_tracking/replica_id.dart';
 import 'package:p2p_crdt_sync/src/data/document/document.dart';
 import 'package:p2p_crdt_sync/src/data/document/document_state.dart';
 import 'package:p2p_crdt_sync/src/io/codec/document_codec.dart';
+import 'package:p2p_crdt_sync/src/io/storage/saved_document.dart';
 import 'package:p2p_crdt_sync/src/sync/delta_buffer.dart';
 import 'package:p2p_crdt_sync/src/sync/document_sync.dart';
 import 'package:p2p_crdt_sync/src/sync/protocol/message_codec.dart';
@@ -57,12 +58,13 @@ final class Device {
 
   DocumentState get state => document.state;
 
-  /// Starts again from the encoded state and the saved clock. The buffer
-  /// starts empty, and losing it must be harmless.
-  void restart() => _start(
-    decodeDocumentState(encodeDocumentState(document.state)),
-    document.clockState,
-  );
+  /// Starts again from the saved document. The buffer starts empty, and
+  /// losing it must be harmless.
+  void restart() {
+    final saved = SavedDocument(document.state, document.clockState);
+    final loaded = decodeSavedDocument(encodeSavedDocument(saved));
+    _start(loaded.state, loaded.clockState);
+  }
 
   void change(Random random) {
     sync.change((document) => randomChange(document, random));
