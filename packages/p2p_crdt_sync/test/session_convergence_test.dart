@@ -1,12 +1,10 @@
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:p2p_crdt_sync/src/data/change_tracking/replica_id.dart';
 import 'package:p2p_crdt_sync/src/data/document/document.dart';
 import 'package:p2p_crdt_sync/src/data/document/document_state.dart';
 import 'package:p2p_crdt_sync/src/io/codec/document_codec.dart';
 import 'package:p2p_crdt_sync/src/io/storage/saved_document.dart';
-import 'package:p2p_crdt_sync/src/io/storage/storage.dart';
 import 'package:p2p_crdt_sync/src/io/transport/connection_closed_exception.dart';
 import 'package:p2p_crdt_sync/src/io/transport/in_memory_transport.dart';
 import 'package:p2p_crdt_sync/src/sync/delta_buffer.dart';
@@ -19,26 +17,7 @@ import 'package:test/test.dart';
 import 'helpers/connected_pair.dart';
 import 'helpers/document_generator.dart';
 import 'helpers/seeds.dart';
-
-/// Like a file, it takes a few turns of the event loop to write, so other
-/// work can happen while it saves.
-final class SlowStorage implements Storage {
-  final Random _random;
-  final Map<String, Uint8List> _saved = {};
-
-  SlowStorage(this._random);
-
-  @override
-  Future<Uint8List?> read(String key) async => _saved[key];
-
-  @override
-  Future<void> write(String key, Uint8List bytes) async {
-    for (var i = _random.nextInt(4); i > 0; i--) {
-      await Future<void>.delayed(Duration.zero);
-    }
-    _saved[key] = bytes;
-  }
-}
+import 'helpers/slow_storage.dart';
 
 /// A device with its documents, a storage that survives its crashes and a
 /// clock that the test moves.

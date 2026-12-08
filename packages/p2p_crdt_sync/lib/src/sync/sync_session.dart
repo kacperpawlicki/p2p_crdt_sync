@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import '../data/change_tracking/dot_context.dart';
 import '../io/transport/connection.dart';
 import '../io/transport/connection_closed_exception.dart';
 import 'document_sync.dart';
@@ -15,6 +16,12 @@ final class SyncSession {
   final Map<String, DocumentSync> _documents;
   final _peer = Completer<HelloMessage>();
   final Set<String> _awaitingReply = {};
+
+  /// What the peer has of each document: what it said in its summary, what
+  /// it sent, and what was sent to it.
+  final Map<String, DotContext> _peerKnows = {};
+
+  Future<void> _outgoing = Future.value();
   Completer<void>? _synced;
   Object? _error;
 
@@ -39,12 +46,27 @@ final class SyncSession {
     final synced = Completer<void>();
     synced.future.ignore();
     _synced = synced;
+    // The map may get new documents while the summaries are sent.
+    final documents = _documents.values.toList();
     _awaitingReply.addAll(_documents.keys);
-    for (final document in _documents.values) {
+    for (final document in documents) {
       await _send(document.summary());
     }
     _completeIfSynced();
     return synced.future;
+  }
+
+  void syncDocument(String documentId) {
+    final document = _documents[documentId];
+    if (document != null) {
+      unawaited(_send(document.summary()));
+    }
+  }
+
+  /// Sends the peer the changes of the document that it does not have yet,
+  /// once it has sent a summary of it.
+  void pushChanges(String documentId) {
+    _inOrder(() => _sendChanges(documentId, evenIfNothing: false));
   }
 
   void _receive(Uint8List bytes) {
@@ -64,33 +86,74 @@ final class SyncSession {
         }
         _peer.complete(message);
       case SummaryMessage():
-        unawaited(_reply(message));
+        _peerLearned(message.documentId, message.context);
+        _inOrder(() => _sendChanges(message.documentId, evenIfNothing: true));
       case DeltasMessage():
         _documents[message.documentId]?.receiveDeltas(message);
+        _peerLearned(message.documentId, _contextOf(message));
         _replied(message.documentId);
       case FullStateMessage():
         _documents[message.documentId]?.receiveFullState(message);
+        _peerLearned(message.documentId, _contextOf(message));
         _replied(message.documentId);
     }
   }
 
-  Future<void> _reply(SummaryMessage summary) async {
-    final document = _documents[summary.documentId];
-    if (document == null) {
-      await _send(DeltasMessage(summary.documentId, const []));
+  // What the peer is known to have only holds if the changes sent to it
+  // arrive in the order they were sent.
+  void _inOrder(Future<void> Function() send) {
+    _outgoing = _outgoing.then((_) => send());
+  }
+
+  Future<void> _sendChanges(
+    String documentId, {
+    required bool evenIfNothing,
+  }) async {
+    final document = _documents[documentId];
+    final peerKnows = _peerKnows[documentId];
+    if (_error != null || document == null || peerKnows == null) {
+      if (evenIfNothing) {
+        await _send(DeltasMessage(documentId, const []));
+      }
       return;
     }
-    final reply = document.replyTo(summary);
+    final changes = document.replyTo(SummaryMessage(documentId, peerKnows));
+    if (!evenIfNothing && _isEmpty(changes)) return;
     try {
-      // The reply may hold own changes. They must be saved before they leave,
+      // The changes may hold own ones. They must be saved before they leave,
       // or a restart could give the same dot to another change.
       await document.save();
     } catch (error) {
       _end(error);
       return;
     }
-    await _send(reply);
+    _peerLearned(documentId, _contextOf(changes));
+    await _send(changes);
   }
+
+  void _peerLearned(String documentId, DotContext context) {
+    final known = _peerKnows[documentId];
+    _peerKnows[documentId] = known == null ? context : known.union(context);
+  }
+
+  DotContext _contextOf(SyncMessage changes) {
+    switch (changes) {
+      case DeltasMessage():
+        var context = const DotContext();
+        for (final delta in changes.deltas) {
+          context = context.union(delta.context);
+        }
+        return context;
+      case FullStateMessage():
+        return changes.state.context;
+      case HelloMessage():
+      case SummaryMessage():
+        throw ArgumentError.value(changes, 'changes', 'Holds no changes');
+    }
+  }
+
+  bool _isEmpty(SyncMessage changes) =>
+      changes is DeltasMessage && changes.deltas.isEmpty;
 
   void _replied(String documentId) {
     _awaitingReply.remove(documentId);

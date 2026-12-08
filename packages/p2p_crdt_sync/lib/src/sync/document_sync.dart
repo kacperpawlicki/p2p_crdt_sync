@@ -12,16 +12,19 @@ final class DocumentSync {
   final Document document;
   final DeltaBuffer _buffer;
   final DocumentSaver? _saver;
+  final void Function()? _onChange;
 
-  /// Without a [saver], nothing is saved.
+  /// [onChange] runs after a local change and after changes from a peer are
+  /// applied.
   DocumentSync(
     this.documentId,
     this.document,
     this._buffer, {
     DocumentSaver? saver,
-  }) : _saver = saver;
+    void Function()? onChange,
+  }) : _saver = saver,
+       _onChange = onChange;
 
-  /// Saves the state that the document has at the moment of the call.
   Future<void> save() async {
     await _saver?.save(document);
   }
@@ -49,19 +52,23 @@ final class DocumentSync {
     final delta = operation(document);
     if (delta != null) {
       _buffer.add(delta, before);
+      _onChange?.call();
     }
     return delta;
   }
 
   void receiveDeltas(DeltasMessage message) {
+    if (message.deltas.isEmpty) return;
     final before = document.state.context;
     // The deltas are applied as one change, never only some of them.
     document.apply(_mergeAll(message.deltas));
     _buffer.addAll(message.deltas, before);
+    _onChange?.call();
   }
 
   void receiveFullState(FullStateMessage message) {
     document.apply(message.state);
+    _onChange?.call();
   }
 
   DocumentState _mergeAll(List<DocumentState> deltas) {
