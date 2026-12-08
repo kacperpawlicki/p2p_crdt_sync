@@ -64,7 +64,7 @@ final class SyncSession {
         }
         _peer.complete(message);
       case SummaryMessage():
-        unawaited(_send(_replyTo(message)));
+        unawaited(_reply(message));
       case DeltasMessage():
         _documents[message.documentId]?.receiveDeltas(message);
         _replied(message.documentId);
@@ -74,12 +74,22 @@ final class SyncSession {
     }
   }
 
-  SyncMessage _replyTo(SummaryMessage summary) {
+  Future<void> _reply(SummaryMessage summary) async {
     final document = _documents[summary.documentId];
     if (document == null) {
-      return DeltasMessage(summary.documentId, const []);
+      await _send(DeltasMessage(summary.documentId, const []));
+      return;
     }
-    return document.replyTo(summary);
+    final reply = document.replyTo(summary);
+    try {
+      // The reply may hold own changes. They must be saved before they leave,
+      // or a restart could give the same dot to another change.
+      await document.save();
+    } catch (error) {
+      _end(error);
+      return;
+    }
+    await _send(reply);
   }
 
   void _replied(String documentId) {

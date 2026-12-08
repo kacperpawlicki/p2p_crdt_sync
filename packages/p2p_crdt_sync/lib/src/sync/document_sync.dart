@@ -1,6 +1,7 @@
 import '../data/document/document.dart';
 import '../data/document/document_state.dart';
 import 'delta_buffer.dart';
+import 'document_saver.dart';
 import 'protocol/sync_message.dart';
 import 'sync_reply.dart';
 
@@ -10,8 +11,20 @@ final class DocumentSync {
   final String documentId;
   final Document document;
   final DeltaBuffer _buffer;
+  final DocumentSaver? _saver;
 
-  DocumentSync(this.documentId, this.document, this._buffer);
+  /// Without a [saver], nothing is saved.
+  DocumentSync(
+    this.documentId,
+    this.document,
+    this._buffer, {
+    DocumentSaver? saver,
+  }) : _saver = saver;
+
+  /// Saves the state that the document has at the moment of the call.
+  Future<void> save() async {
+    await _saver?.save(document);
+  }
 
   SummaryMessage summary() =>
       SummaryMessage(documentId, document.state.context);
