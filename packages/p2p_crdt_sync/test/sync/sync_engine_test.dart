@@ -128,8 +128,7 @@ void main() {
       network = InMemoryNetwork();
     });
 
-    Future<SyncEngine> newEngine() =>
-        SyncEngine.open(InMemoryStorage(), batchDelay: Duration.zero);
+    Future<SyncEngine> newEngine() => openTestEngine();
 
     Future<DocumentSync> notesWith(SyncEngine engine, Value tag) async {
       final notes = await engine.openDocument('notes');
@@ -244,22 +243,6 @@ void main() {
       network = InMemoryNetwork();
     });
 
-    Future<SyncEngine> startedEngine(
-      Transport transport, {
-      List<String> documentIds = const ['notes'],
-    }) async {
-      final engine = await SyncEngine.open(
-        InMemoryStorage(),
-        batchDelay: Duration.zero,
-      );
-      for (final documentId in documentIds) {
-        await engine.openDocument(documentId);
-      }
-      await engine.start(transport, advertiseAs: testGroup, deviceName: '');
-      await pumpEventQueue();
-      return engine;
-    }
-
     InMemoryTransport transportAt(String address, {int maxConnections = 4}) =>
         InMemoryTransport(
           network,
@@ -319,17 +302,101 @@ void main() {
       expect(tasksB.document.setElements('tags'), {x});
     });
   });
+
+  group('SyncEngine reconnection', () {
+    late InMemoryNetwork network;
+
+    setUp(() {
+      network = InMemoryNetwork();
+    });
+
+    InMemoryTransport transportAt(String address, {int maxConnections = 4}) =>
+        InMemoryTransport(
+          network,
+          address: address,
+          maxConnections: maxConnections,
+        );
+
+    test('connects again after a broken connection', () async {
+      final transportA = CountingTransport(transportAt('a'));
+      final a = await startedEngine(transportA);
+      final b = await startedEngine(transportAt('b'));
+      final notesA = await a.openDocument('notes');
+      final notesB = await b.openDocument('notes');
+
+      await transportA.breakConnections();
+      notesB.change((document) => document.addToSet('tags', x));
+      await pumpEventQueue();
+
+      expect(transportA.openConnections, 1);
+      expect(notesA.document.setElements('tags'), {x});
+    });
+
+    test('tries a failed connection again once there is room', () async {
+      final a = await startedEngine(transportAt('a', maxConnections: 1));
+      final b = await startedEngine(transportAt('b', maxConnections: 1));
+      final notesB = await b.openDocument('notes');
+      notesB.change((document) => document.addToSet('tags', x));
+      final c = await startedEngine(transportAt('c', maxConnections: 1));
+      final notesC = await c.openDocument('notes');
+      expect(notesC.document.setElements('tags'), isEmpty);
+
+      await a.close();
+      await pumpEventQueue(times: 100);
+
+      expect(notesC.document.setElements('tags'), {x});
+    });
+
+    test('waits twice as long after each failure, up to a limit', () {
+      Duration delayAfter(int failed) => retryDelay(
+        failed,
+        first: const Duration(seconds: 1),
+        max: const Duration(minutes: 1),
+      );
+
+      expect(delayAfter(0), const Duration(seconds: 1));
+      expect(delayAfter(1), const Duration(seconds: 2));
+      expect(delayAfter(3), const Duration(seconds: 8));
+      expect(delayAfter(100), const Duration(minutes: 1));
+    });
+  });
 }
 
 const testGroup = TransportId('group');
 
+/// An engine that waits for nothing and closes after the test.
+Future<SyncEngine> openTestEngine() async {
+  final engine = await SyncEngine.open(
+    InMemoryStorage(),
+    batchDelay: Duration.zero,
+    retryDelay: Duration.zero,
+  );
+  addTearDown(() => engine.close());
+  return engine;
+}
+
+Future<SyncEngine> startedEngine(
+  Transport transport, {
+  List<String> documentIds = const ['notes'],
+}) async {
+  final engine = await openTestEngine();
+  for (final documentId in documentIds) {
+    await engine.openDocument(documentId);
+  }
+  await engine.start(transport, advertiseAs: testGroup, deviceName: '');
+  await pumpEventQueue();
+  return engine;
+}
+
 /// Counts the open connections of a transport and the messages it sends.
 final class CountingTransport implements Transport {
   final Transport _inner;
-  int openConnections = 0;
+  final List<Connection> _open = [];
   int sentMessages = 0;
 
   CountingTransport(this._inner);
+
+  int get openConnections => _open.length;
 
   @override
   int get maxMessageSize => _inner.maxMessageSize;
@@ -352,9 +419,16 @@ final class CountingTransport implements Transport {
   @override
   Future<void> stop() => _inner.stop();
 
+  /// Breaks every open connection, as if the devices went out of range.
+  Future<void> breakConnections() async {
+    for (final connection in _open.toList()) {
+      await connection.close();
+    }
+  }
+
   Connection _counted(Connection connection) {
-    openConnections++;
-    unawaited(connection.done.then((_) => openConnections--));
+    _open.add(connection);
+    unawaited(connection.done.then((_) => _open.remove(connection)));
     return _CountedConnection(connection, this);
   }
 }
