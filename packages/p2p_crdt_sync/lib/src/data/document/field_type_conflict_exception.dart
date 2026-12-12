@@ -1,4 +1,4 @@
-/// Thrown when another replica uses a field name with another type, for
+/// Reported when another device uses a field name with another type, for
 /// example in a different version of the app.
 final class FieldTypeConflictException implements Exception {
   final String field;

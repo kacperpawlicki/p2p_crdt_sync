@@ -1,4 +1,5 @@
-/// What a device advertises on a transport.
+/// What a device advertises on a transport. Devices that advertise the same
+/// id find each other.
 final class TransportId {
   final String value;
 

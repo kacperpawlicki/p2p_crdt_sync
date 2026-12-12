@@ -1,4 +1,5 @@
-/// A device found by a transport.
+/// A device found by a transport. Its id comes from the transport and may
+/// change from one meeting to the next.
 final class NearbyEndpoint {
   final String id;
 

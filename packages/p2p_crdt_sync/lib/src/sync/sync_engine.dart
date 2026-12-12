@@ -13,6 +13,7 @@ import '../io/transport/connection_failed_exception.dart';
 import '../io/transport/nearby_endpoint.dart';
 import '../io/transport/transport.dart';
 import '../io/transport/transport_id.dart';
+import 'api/sync_document.dart';
 import 'delta_buffer.dart';
 import 'document_saver.dart';
 import 'document_sync.dart';
@@ -24,18 +25,14 @@ import 'sync_session.dart';
 final class SyncEngine {
   static const _replicaKey = 'replica';
 
-  final ReplicaId replica;
+  final ReplicaId _replica;
   final Storage _storage;
-
-  /// How long changes are gathered before they are saved and sent together.
   final Duration _batchDelay;
-
-  /// The wait before the first new attempt to connect to a device.
   final Duration _retryDelay;
-
   final Duration _maxRetryDelay;
-  final Map<String, Future<DocumentSync>> _documents = {};
+  final Map<String, Future<SyncDocument>> _documents = {};
   final Map<String, DocumentSync> _openDocuments = {};
+  final List<StreamController<void>> _changes = [];
   final Map<String, Timer> _batchTimers = {};
   final List<_Link> _links = [];
   final Set<NearbyEndpoint> _connecting = {};
@@ -47,7 +44,7 @@ final class SyncEngine {
   bool _closing = false;
 
   SyncEngine._(
-    this.replica,
+    this._replica,
     this._storage, {
     required Duration batchDelay,
     required Duration retryDelay,
@@ -56,6 +53,9 @@ final class SyncEngine {
        _retryDelay = retryDelay,
        _maxRetryDelay = maxRetryDelay;
 
+  /// Changes are gathered for [batchDelay] before they are saved and sent
+  /// together. A lost connection is tried again after [retryDelay], then
+  /// after twice as long each time, but at most after [maxRetryDelay].
   static Future<SyncEngine> open(
     Storage storage, {
     Duration batchDelay = const Duration(milliseconds: 300),
@@ -79,19 +79,24 @@ final class SyncEngine {
     );
   }
 
-  /// Errors that no caller waits for, such as a failed save after a change.
+  /// Errors that no caller waits for, such as a failed save after a change,
+  /// or a field that another device uses with another type.
   Stream<Object> get errors => _errors.stream;
 
-  Future<DocumentSync> openDocument(String documentId) =>
+  /// The saved document under [documentId], or a new empty one. The same id
+  /// always gives the same document.
+  Future<SyncDocument> openDocument(String documentId) =>
       _documents[documentId] ??= _load(documentId);
 
+  /// Starts syncing with nearby devices that advertise the same
+  /// [advertiseAs]. An engine is started only once.
   Future<void> start(
     Transport transport, {
     required TransportId advertiseAs,
     required String deviceName,
   }) async {
     _transport = transport;
-    _hello = HelloMessage(replica, deviceName);
+    _hello = HelloMessage(_replica, deviceName);
     transport.nearby.listen((endpoint) {
       unawaited(_connectTo(endpoint));
     });
@@ -101,6 +106,7 @@ final class SyncEngine {
     await transport.start(advertiseAs: advertiseAs);
   }
 
+  /// Stops syncing and waits until every change is saved.
   Future<void> close() async {
     _closing = true;
     await _transport?.stop();
@@ -108,34 +114,44 @@ final class SyncEngine {
       timer.cancel();
     }
     for (final opening in _documents.values) {
-      final sync = await opening;
+      await opening;
+    }
+    for (final sync in _openDocuments.values) {
       await sync.save();
+    }
+    for (final changes in _changes) {
+      await changes.close();
     }
     await _errors.close();
   }
 
-  Future<DocumentSync> _load(String documentId) async {
+  Future<SyncDocument> _load(String documentId) async {
     final key = 'document:$documentId';
     final bytes = await _storage.read(key);
     final saved = bytes == null ? null : decodeSavedDocument(bytes);
     final document = Document(
-      replica,
+      _replica,
       state: saved?.state ?? DocumentState.empty,
       clockState: saved?.clockState,
     );
     final saver = DocumentSaver(_storage, key);
+    final changes = StreamController<void>.broadcast();
+    _changes.add(changes);
     final sync = DocumentSync(
       documentId,
       document,
       DeltaBuffer(sizeOf: encodedSize),
       saver: saver,
-      onChange: () => _gatherChange(documentId, saver, document),
+      onChange: () {
+        changes.add(null);
+        _gatherChange(documentId, saver, document);
+      },
     );
     _openDocuments[documentId] = sync;
     for (final link in _links) {
       link.session.syncDocument(documentId);
     }
-    return sync;
+    return SyncDocument(sync, changes.stream);
   }
 
   /// Saves and sends the changes of a document once [_batchDelay] has
@@ -224,7 +240,8 @@ final class SyncEngine {
     }
   }
 
-  ReplicaId _opener(_Link link) => link.endpoint != null ? replica : link.peer!;
+  ReplicaId _opener(_Link link) =>
+      link.endpoint != null ? _replica : link.peer!;
 
   void _report(Object error) {
     if (!_errors.isClosed) _errors.add(error);

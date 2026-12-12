@@ -1,27 +1,19 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:p2p_crdt_sync/src/data/change_tracking/replica_id.dart';
-import 'package:p2p_crdt_sync/src/data/crdt/value.dart';
-import 'package:p2p_crdt_sync/src/data/document/document.dart';
-import 'package:p2p_crdt_sync/src/data/document/document_state.dart';
 import 'package:p2p_crdt_sync/src/data/document/field_type_conflict_exception.dart';
 import 'package:p2p_crdt_sync/src/io/storage/in_memory_storage.dart';
 import 'package:p2p_crdt_sync/src/io/storage/storage.dart';
-import 'package:p2p_crdt_sync/src/io/transport/connection.dart';
 import 'package:p2p_crdt_sync/src/io/transport/in_memory_transport.dart';
-import 'package:p2p_crdt_sync/src/io/transport/nearby_endpoint.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport.dart';
-import 'package:p2p_crdt_sync/src/io/transport/transport_id.dart';
-import 'package:p2p_crdt_sync/src/sync/document_sync.dart';
-import 'package:p2p_crdt_sync/src/sync/protocol/sync_message.dart';
+import 'package:p2p_crdt_sync/src/sync/api/sync_document.dart';
 import 'package:p2p_crdt_sync/src/sync/sync_engine.dart';
 import 'package:test/test.dart';
 
 import '../helpers/seeds.dart';
 import '../helpers/slow_storage.dart';
+import '../helpers/test_engines.dart';
 
 /// Saves the replica of the device but no document, as if the disk were full.
 final class FullDiskStorage implements Storage {
@@ -39,24 +31,29 @@ final class FullDiskStorage implements Storage {
   }
 }
 
+Future<SyncEngine> openEngine(Storage storage) =>
+    SyncEngine.open(storage, batchDelay: Duration.zero);
+
+Set<String> tagsOf(SyncDocument document) =>
+    document.set<String>('tags').values;
+
 void main() {
-  final x = StringValue('x');
+  const x = 'x';
 
   group('SyncEngine', () {
     test('keeps the replica of the device across restarts', () async {
       final storage = InMemoryStorage();
 
-      final first = await SyncEngine.open(storage, batchDelay: Duration.zero);
-      final second = await SyncEngine.open(storage, batchDelay: Duration.zero);
+      await openEngine(storage);
+      final saved = await storage.read('replica');
+      await openEngine(storage);
 
-      expect(second.replica, first.replica);
+      expect(saved, isNotNull);
+      expect(await storage.read('replica'), same(saved));
     });
 
     test('opens a new document empty and each document once', () async {
-      final engine = await SyncEngine.open(
-        InMemoryStorage(),
-        batchDelay: Duration.zero,
-      );
+      final engine = await openEngine(InMemoryStorage());
 
       final opened = await Future.wait([
         engine.openDocument('notes'),
@@ -64,58 +61,64 @@ void main() {
       ]);
 
       expect(opened.first, same(opened.last));
-      expect(opened.first.document.state, DocumentState.empty);
+      expect(tagsOf(opened.first), isEmpty);
     });
 
     test('saves local changes without waiting for close', () async {
       final storage = InMemoryStorage();
-      final first = await SyncEngine.open(storage, batchDelay: Duration.zero);
+      final first = await openEngine(storage);
       final notes = await first.openDocument('notes');
 
-      notes.change((document) => document.addToSet('tags', x));
+      notes.set<String>('tags').add(x);
       await pumpEventQueue();
 
-      final second = await SyncEngine.open(storage, batchDelay: Duration.zero);
-      final reopened = await second.openDocument('notes');
-      expect(reopened.document.state, notes.document.state);
+      final second = await openEngine(storage);
+      expect(tagsOf(await second.openDocument('notes')), {x});
     });
 
     test('saves changes received from a peer', () async {
-      final storage = InMemoryStorage();
-      final first = await SyncEngine.open(storage, batchDelay: Duration.zero);
-      final notes = await first.openDocument('notes');
-      final delta = Document(ReplicaId(1)).addToSet('tags', x);
+      final network = InMemoryNetwork();
+      final storageB = InMemoryStorage();
+      final a = await openTestEngine();
+      final b = await openEngine(storageB);
+      addTearDown(() => b.close());
+      (await a.openDocument('notes')).set<String>('tags').add(x);
+      await b.openDocument('notes');
 
-      notes.receiveDeltas(DeltasMessage('notes', [delta]));
+      await a.start(
+        InMemoryTransport(network, address: 'a'),
+        advertiseAs: testGroup,
+        deviceName: '',
+      );
+      await b.start(
+        InMemoryTransport(network, address: 'b'),
+        advertiseAs: testGroup,
+        deviceName: '',
+      );
       await pumpEventQueue();
 
-      final second = await SyncEngine.open(storage, batchDelay: Duration.zero);
-      final reopened = await second.openDocument('notes');
-      expect(reopened.document.setElements('tags'), {x});
+      final reopened = await openEngine(storageB);
+      expect(tagsOf(await reopened.openDocument('notes')), {x});
     });
 
     test('close waits until every change is saved', () async {
       final storage = SlowStorage(Random(0));
-      final first = await SyncEngine.open(storage, batchDelay: Duration.zero);
+      final first = await openEngine(storage);
       final notes = await first.openDocument('notes');
 
-      notes.change((document) => document.addToSet('tags', x));
+      notes.set<String>('tags').add(x);
       await first.close();
 
-      final second = await SyncEngine.open(storage, batchDelay: Duration.zero);
-      final reopened = await second.openDocument('notes');
-      expect(reopened.document.state, notes.document.state);
+      final second = await openEngine(storage);
+      expect(tagsOf(await second.openDocument('notes')), {x});
     });
 
     test('reports a failed save in errors', () async {
-      final engine = await SyncEngine.open(
-        FullDiskStorage(),
-        batchDelay: Duration.zero,
-      );
+      final engine = await openEngine(FullDiskStorage());
       final notes = await engine.openDocument('notes');
       final firstError = engine.errors.first;
 
-      notes.change((document) => document.addToSet('tags', x));
+      notes.set<String>('tags').add(x);
 
       expect(await firstError, isA<FileSystemException>());
     });
@@ -128,11 +131,9 @@ void main() {
       network = InMemoryNetwork();
     });
 
-    Future<SyncEngine> newEngine() => openTestEngine();
-
-    Future<DocumentSync> notesWith(SyncEngine engine, Value tag) async {
+    Future<SyncDocument> notesWith(SyncEngine engine, String tag) async {
       final notes = await engine.openDocument('notes');
-      notes.change((document) => document.addToSet('tags', tag));
+      notes.set<String>('tags').add(tag);
       return notes;
     }
 
@@ -143,29 +144,26 @@ void main() {
         InMemoryTransport(network, address: address);
 
     test('two engines that meet end with the same document', () async {
-      final a = await newEngine();
-      final b = await newEngine();
-      final notesA = await notesWith(a, StringValue('a'));
-      final notesB = await notesWith(b, StringValue('b'));
+      final a = await openTestEngine();
+      final b = await openTestEngine();
+      final notesA = await notesWith(a, 'a');
+      final notesB = await notesWith(b, 'b');
 
       await start(a, transportAt('a'));
       await start(b, transportAt('b'));
       await pumpEventQueue();
 
-      expect(notesA.document.setElements('tags'), {
-        StringValue('a'),
-        StringValue('b'),
-      });
-      expect(notesB.document.state, notesA.document.state);
+      expect(tagsOf(notesA), {'a', 'b'});
+      expect(tagsOf(notesB), {'a', 'b'});
     });
 
     test('three engines that meet end with the same document', () async {
       final engines = <SyncEngine>[];
-      final notes = <DocumentSync>[];
+      final notes = <SyncDocument>[];
       for (var i = 0; i < 3; i++) {
-        final engine = await newEngine();
+        final engine = await openTestEngine();
         engines.add(engine);
-        notes.add(await notesWith(engine, IntValue(i)));
+        notes.add(await notesWith(engine, '$i'));
       }
 
       for (var i = 0; i < 3; i++) {
@@ -174,8 +172,7 @@ void main() {
       await pumpEventQueue();
 
       for (final copy in notes) {
-        expect(copy.document.setElements('tags'), hasLength(3));
-        expect(copy.document.state, notes.first.document.state);
+        expect(tagsOf(copy), {'0', '1', '2'});
       }
     });
 
@@ -194,8 +191,8 @@ void main() {
           InMemoryTransport(delayed, address: 'b'),
         );
 
-        await start(await newEngine(), transportA);
-        await start(await newEngine(), transportB);
+        await start(await openTestEngine(), transportA);
+        await start(await openTestEngine(), transportB);
         await pumpEventQueue(times: 100);
 
         expect(transportA.openConnections, 1);
@@ -204,12 +201,10 @@ void main() {
     });
 
     test('reports a field of another type in errors', () async {
-      final a = await newEngine();
-      final b = await newEngine();
-      final notesA = await a.openDocument('notes');
-      final notesB = await b.openDocument('notes');
-      notesA.change((document) => document.writeRegister('title', x));
-      notesB.change((document) => document.addToSet('title', x));
+      final a = await openTestEngine();
+      final b = await openTestEngine();
+      (await a.openDocument('notes')).value<String>('title').set(x);
+      (await b.openDocument('notes')).set<String>('title').add(x);
       final firstError = Future.any([a.errors.first, b.errors.first]);
 
       await start(a, transportAt('a'));
@@ -219,8 +214,8 @@ void main() {
     });
 
     test('ends the connections of a closed engine quietly', () async {
-      final a = await newEngine();
-      final b = await newEngine();
+      final a = await openTestEngine();
+      final b = await openTestEngine();
       final transportB = CountingTransport(transportAt('b'));
       final errorsOfB = <Object>[];
       b.errors.listen(errorsOfB.add);
@@ -259,20 +254,18 @@ void main() {
       final notesB = await b.openDocument('notes');
       // With a shared base, a few changes go as deltas, not the full state.
       for (var i = 0; i < 20; i++) {
-        notesA.change(
-          (document) => document.addToSet('base', StringValue('element $i')),
-        );
+        notesA.set<String>('base').add('element $i');
       }
       await pumpEventQueue();
       final sentByA = transportA.sentMessages;
       final sentByB = transportB.sentMessages;
 
       for (var i = 0; i < 3; i++) {
-        notesA.change((document) => document.addToSet('tags', IntValue(i)));
+        notesA.set<String>('tags').add('$i');
       }
       await pumpEventQueue();
 
-      expect(notesB.document.state, notesA.document.state);
+      expect(tagsOf(notesB), {'0', '1', '2'});
       expect(transportA.sentMessages - sentByA, 1);
       expect(transportB.sentMessages - sentByB, 0);
     });
@@ -284,10 +277,10 @@ void main() {
       final notesA = await a.openDocument('notes');
       final notesC = await c.openDocument('notes');
 
-      notesA.change((document) => document.addToSet('tags', x));
+      notesA.set<String>('tags').add(x);
       await pumpEventQueue();
 
-      expect(notesC.document.setElements('tags'), {x});
+      expect(tagsOf(notesC), {x});
     });
 
     test('syncs a document opened after connecting', () async {
@@ -295,11 +288,11 @@ void main() {
       final b = await startedEngine(transportAt('b'), documentIds: []);
 
       final tasksA = await a.openDocument('tasks');
-      tasksA.change((document) => document.addToSet('tags', x));
+      tasksA.set<String>('tags').add(x);
       final tasksB = await b.openDocument('tasks');
       await pumpEventQueue();
 
-      expect(tasksB.document.setElements('tags'), {x});
+      expect(tagsOf(tasksB), {x});
     });
   });
 
@@ -325,26 +318,25 @@ void main() {
       final notesB = await b.openDocument('notes');
 
       await transportA.breakConnections();
-      notesB.change((document) => document.addToSet('tags', x));
+      notesB.set<String>('tags').add(x);
       await pumpEventQueue();
 
       expect(transportA.openConnections, 1);
-      expect(notesA.document.setElements('tags'), {x});
+      expect(tagsOf(notesA), {x});
     });
 
     test('tries a failed connection again once there is room', () async {
       final a = await startedEngine(transportAt('a', maxConnections: 1));
       final b = await startedEngine(transportAt('b', maxConnections: 1));
-      final notesB = await b.openDocument('notes');
-      notesB.change((document) => document.addToSet('tags', x));
+      (await b.openDocument('notes')).set<String>('tags').add(x);
       final c = await startedEngine(transportAt('c', maxConnections: 1));
       final notesC = await c.openDocument('notes');
-      expect(notesC.document.setElements('tags'), isEmpty);
+      expect(tagsOf(notesC), isEmpty);
 
       await a.close();
       await pumpEventQueue(times: 100);
 
-      expect(notesC.document.setElements('tags'), {x});
+      expect(tagsOf(notesC), {x});
     });
 
     test('waits twice as long after each failure, up to a limit', () {
@@ -360,97 +352,4 @@ void main() {
       expect(delayAfter(100), const Duration(minutes: 1));
     });
   });
-}
-
-const testGroup = TransportId('group');
-
-/// An engine that waits for nothing and closes after the test.
-Future<SyncEngine> openTestEngine() async {
-  final engine = await SyncEngine.open(
-    InMemoryStorage(),
-    batchDelay: Duration.zero,
-    retryDelay: Duration.zero,
-  );
-  addTearDown(() => engine.close());
-  return engine;
-}
-
-Future<SyncEngine> startedEngine(
-  Transport transport, {
-  List<String> documentIds = const ['notes'],
-}) async {
-  final engine = await openTestEngine();
-  for (final documentId in documentIds) {
-    await engine.openDocument(documentId);
-  }
-  await engine.start(transport, advertiseAs: testGroup, deviceName: '');
-  await pumpEventQueue();
-  return engine;
-}
-
-/// Counts the open connections of a transport and the messages it sends.
-final class CountingTransport implements Transport {
-  final Transport _inner;
-  final List<Connection> _open = [];
-  int sentMessages = 0;
-
-  CountingTransport(this._inner);
-
-  int get openConnections => _open.length;
-
-  @override
-  int get maxMessageSize => _inner.maxMessageSize;
-
-  @override
-  Stream<NearbyEndpoint> get nearby => _inner.nearby;
-
-  @override
-  Stream<Connection> get incoming =>
-      _inner.incoming.map((connection) => _counted(connection));
-
-  @override
-  Future<void> start({required TransportId advertiseAs}) =>
-      _inner.start(advertiseAs: advertiseAs);
-
-  @override
-  Future<Connection> connect(NearbyEndpoint endpoint) async =>
-      _counted(await _inner.connect(endpoint));
-
-  @override
-  Future<void> stop() => _inner.stop();
-
-  /// Breaks every open connection, as if the devices went out of range.
-  Future<void> breakConnections() async {
-    for (final connection in _open.toList()) {
-      await connection.close();
-    }
-  }
-
-  Connection _counted(Connection connection) {
-    _open.add(connection);
-    unawaited(connection.done.then((_) => _open.remove(connection)));
-    return _CountedConnection(connection, this);
-  }
-}
-
-final class _CountedConnection implements Connection {
-  final Connection _inner;
-  final CountingTransport _transport;
-
-  _CountedConnection(this._inner, this._transport);
-
-  @override
-  Stream<Uint8List> get messages => _inner.messages;
-
-  @override
-  Future<void> get done => _inner.done;
-
-  @override
-  Future<void> send(Uint8List message) {
-    _transport.sentMessages++;
-    return _inner.send(message);
-  }
-
-  @override
-  Future<void> close() => _inner.close();
 }
