@@ -5,10 +5,13 @@ import 'dart:typed_data';
 import 'package:p2p_crdt_sync/src/data/document/field_type_conflict_exception.dart';
 import 'package:p2p_crdt_sync/src/io/storage/in_memory_storage.dart';
 import 'package:p2p_crdt_sync/src/io/storage/storage.dart';
+import 'package:p2p_crdt_sync/src/io/transport/connection_closed_exception.dart';
 import 'package:p2p_crdt_sync/src/io/transport/in_memory_transport.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport.dart';
+import 'package:p2p_crdt_sync/src/sync/api/nearby_peer.dart';
 import 'package:p2p_crdt_sync/src/sync/api/sync_document.dart';
 import 'package:p2p_crdt_sync/src/sync/sync_engine.dart';
+import 'package:p2p_crdt_sync/src/sync/sync_mode.dart';
 import 'package:test/test.dart';
 
 import '../helpers/seeds.dart';
@@ -350,6 +353,189 @@ void main() {
       expect(delayAfter(1), const Duration(seconds: 2));
       expect(delayAfter(3), const Duration(seconds: 8));
       expect(delayAfter(100), const Duration(minutes: 1));
+    });
+  });
+
+  group('SyncEngine manual mode', () {
+    late InMemoryNetwork network;
+
+    setUp(() {
+      network = InMemoryNetwork();
+    });
+
+    Future<SyncEngine> manualEngine(
+      String name,
+      String tag, {
+      Future<bool> Function(NearbyPeer peer)? onSyncRequest,
+    }) async {
+      final engine = await openTestEngine();
+      (await engine.openDocument('notes')).set<String>('tags').add(tag);
+      await engine.start(
+        InMemoryTransport(network, address: name),
+        advertiseAs: testGroup,
+        deviceName: name,
+        mode: SyncMode.manual,
+        onSyncRequest: onSyncRequest,
+      );
+      await pumpEventQueue();
+      return engine;
+    }
+
+    Future<Set<String>> tagsIn(SyncEngine engine) async =>
+        tagsOf(await engine.openDocument('notes'));
+
+    test('shows nearby devices but exchanges nothing by itself', () async {
+      final a = await manualEngine('a', 'from a');
+      await manualEngine('b', 'from b');
+
+      expect(a.nearbyPeers.single.name, 'b');
+      expect(await tagsIn(a), {'from a'});
+    });
+
+    test('syncs with a chosen device in both directions', () async {
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine('b', 'from b');
+
+      await a.syncWith(a.nearbyPeers.single);
+      await pumpEventQueue();
+
+      expect(await tagsIn(a), {'from a', 'from b'});
+      expect(await tagsIn(b), {'from a', 'from b'});
+    });
+
+    test('sends later changes only while syncing live', () async {
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine('b', 'from b');
+      final notesA = await a.openDocument('notes');
+      final peer = a.nearbyPeers.single;
+
+      await a.syncWith(peer);
+      notesA.set<String>('tags').add('after once');
+      await pumpEventQueue();
+      expect(await tagsIn(b), isNot(contains('after once')));
+
+      await a.syncWith(peer, live: true);
+      notesA.set<String>('tags').add('while live');
+      await pumpEventQueue();
+      expect(await tagsIn(b), contains('while live'));
+
+      a.stopLiveSync(peer);
+      notesA.set<String>('tags').add('after stop');
+      await pumpEventQueue();
+      expect(await tagsIn(b), isNot(contains('after stop')));
+    });
+
+    test('syncs now with every device nearby', () async {
+      final a = await manualEngine('a', 'from a');
+      await manualEngine('b', 'from b');
+      await manualEngine('c', 'from c');
+
+      await a.syncNow();
+
+      expect(await tagsIn(a), {'from a', 'from b', 'from c'});
+    });
+
+    test('tells when a device leaves', () async {
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine('b', 'from b');
+      final peer = a.nearbyPeers.single;
+      final changed = a.peersChanged.first;
+
+      await b.close();
+      await changed;
+
+      expect(a.nearbyPeers, isEmpty);
+      expect(a.syncWith(peer), throwsA(isA<ConnectionClosedException>()));
+    });
+
+    test('asks the app once before syncing with a device', () async {
+      final asked = <String>[];
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine(
+        'b',
+        'from b',
+        onSyncRequest: (peer) async {
+          asked.add(peer.name);
+          return true;
+        },
+      );
+
+      await a.syncWith(a.nearbyPeers.single);
+      await a.syncWith(a.nearbyPeers.single);
+      await pumpEventQueue();
+
+      expect(asked, ['a']);
+      expect(await tagsIn(b), {'from a', 'from b'});
+    });
+
+    test('disconnects a device that the app refuses', () async {
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine(
+        'b',
+        'from b',
+        onSyncRequest: (_) async => false,
+      );
+
+      await expectLater(
+        a.syncWith(a.nearbyPeers.single),
+        throwsA(isA<ConnectionClosedException>()),
+      );
+      await pumpEventQueue();
+
+      expect(await tagsIn(a), {'from a'});
+      expect(await tagsIn(b), {'from b'});
+    });
+
+    test('does not ask when this device started the exchange', () async {
+      final asked = <String>[];
+      final a = await manualEngine(
+        'a',
+        'from a',
+        onSyncRequest: (peer) async {
+          asked.add(peer.name);
+          return true;
+        },
+      );
+      await manualEngine('b', 'from b');
+
+      await a.syncWith(a.nearbyPeers.single);
+      await pumpEventQueue();
+
+      expect(asked, isEmpty);
+      expect(await tagsIn(a), {'from a', 'from b'});
+    });
+
+    test('does not ask in the automatic mode', () async {
+      final asked = <String>[];
+      final engines = <SyncEngine>[];
+      for (final name in ['a', 'b']) {
+        final engine = await openTestEngine();
+        (await engine.openDocument('notes')).set<String>('tags').add(name);
+        await engine.start(
+          InMemoryTransport(network, address: name),
+          advertiseAs: testGroup,
+          deviceName: name,
+          onSyncRequest: (peer) async {
+            asked.add(peer.name);
+            return false;
+          },
+        );
+        engines.add(engine);
+      }
+      await pumpEventQueue();
+
+      expect(asked, isEmpty);
+      expect(await tagsIn(engines.first), {'a', 'b'});
+    });
+
+    test('syncs now also in the automatic mode', () async {
+      final a = await startedEngine(InMemoryTransport(network, address: 'a'));
+      final b = await startedEngine(InMemoryTransport(network, address: 'b'));
+      (await b.openDocument('notes')).set<String>('tags').add(x);
+
+      await a.syncNow();
+
+      expect(await tagsIn(a), {x});
     });
   });
 }

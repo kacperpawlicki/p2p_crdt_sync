@@ -21,11 +21,22 @@ final class SyncSession {
   /// it sent, and what was sent to it.
   final Map<String, DotContext> _peerKnows = {};
 
+  final Future<bool> Function(HelloMessage peer)? _acceptSync;
+  final List<SummaryMessage> _waitingForConsent = [];
+  bool _syncAllowed;
+  bool _askedForConsent = false;
+
   Future<void> _outgoing = Future.value();
   Completer<void>? _synced;
   Object? _error;
 
-  SyncSession(this._connection, HelloMessage hello, this._documents) {
+  SyncSession(
+    this._connection,
+    HelloMessage hello,
+    this._documents, {
+    Future<bool> Function(HelloMessage peer)? acceptSync,
+  }) : _acceptSync = acceptSync,
+       _syncAllowed = acceptSync == null {
     // An error of the session reaches whoever waits for the peer or a sync.
     // When nobody waits yet, it must not count as unhandled.
     _peer.future.ignore();
@@ -43,9 +54,13 @@ final class SyncSession {
     final error = _error;
     if (error != null) throw error;
 
-    final synced = Completer<void>();
-    synced.future.ignore();
-    _synced = synced;
+    _syncAllowed = true;
+    var synced = _synced;
+    if (synced == null || synced.isCompleted) {
+      synced = Completer<void>();
+      synced.future.ignore();
+      _synced = synced;
+    }
     // The map may get new documents while the summaries are sent.
     final documents = _documents.values.toList();
     _awaitingReply.addAll(_documents.keys);
@@ -58,9 +73,10 @@ final class SyncSession {
 
   void syncDocument(String documentId) {
     final document = _documents[documentId];
-    if (document != null) {
-      unawaited(_send(document.summary()));
-    }
+    if (document == null || _awaitingReply.contains(documentId)) return;
+    _syncAllowed = true;
+    _awaitingReply.add(documentId);
+    unawaited(_send(document.summary()));
   }
 
   /// Sends the peer the changes of the document that it does not have yet,
@@ -86,8 +102,12 @@ final class SyncSession {
         }
         _peer.complete(message);
       case SummaryMessage():
-        _peerLearned(message.documentId, message.context);
-        _inOrder(() => _sendChanges(message.documentId, evenIfNothing: true));
+        if (_syncAllowed) {
+          _answer(message);
+        } else {
+          _waitingForConsent.add(message);
+          if (!_askedForConsent) unawaited(_askForConsent());
+        }
       case DeltasMessage():
         _documents[message.documentId]?.receiveDeltas(message);
         _peerLearned(message.documentId, _contextOf(message));
@@ -97,6 +117,41 @@ final class SyncSession {
         _peerLearned(message.documentId, _contextOf(message));
         _replied(message.documentId);
     }
+  }
+
+  void _answer(SummaryMessage summary) {
+    _peerLearned(summary.documentId, summary.context);
+    _inOrder(() => _sendChanges(summary.documentId, evenIfNothing: true));
+    // So that an exchange started by either side goes both ways.
+    if (_peerHasNews(summary)) syncDocument(summary.documentId);
+  }
+
+  Future<void> _askForConsent() async {
+    _askedForConsent = true;
+    final bool accepted;
+    try {
+      accepted = await _acceptSync!(await _peer.future);
+    } catch (error) {
+      _end(error);
+      return;
+    }
+    if (_error != null) return;
+    if (!accepted) {
+      _end(const ConnectionClosedException());
+      return;
+    }
+    _syncAllowed = true;
+    for (final summary in _waitingForConsent) {
+      _answer(summary);
+    }
+    _waitingForConsent.clear();
+  }
+
+  bool _peerHasNews(SummaryMessage summary) {
+    final document = _documents[summary.documentId];
+    if (document == null) return false;
+    final known = document.document.state.context;
+    return summary.context.dotsNotIn(known).isNotEmpty;
   }
 
   // What the peer is known to have only holds if the changes sent to it

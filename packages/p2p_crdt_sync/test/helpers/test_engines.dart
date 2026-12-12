@@ -7,6 +7,7 @@ import 'package:p2p_crdt_sync/src/io/transport/nearby_endpoint.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport_id.dart';
 import 'package:p2p_crdt_sync/src/sync/sync_engine.dart';
+import 'package:p2p_crdt_sync/src/sync/sync_mode.dart';
 import 'package:test/test.dart';
 
 const testGroup = TransportId('group');
@@ -25,12 +26,19 @@ Future<SyncEngine> openTestEngine() async {
 Future<SyncEngine> startedEngine(
   Transport transport, {
   List<String> documentIds = const ['notes'],
+  String deviceName = '',
+  SyncMode mode = SyncMode.automatic,
 }) async {
   final engine = await openTestEngine();
   for (final documentId in documentIds) {
     await engine.openDocument(documentId);
   }
-  await engine.start(transport, advertiseAs: testGroup, deviceName: '');
+  await engine.start(
+    transport,
+    advertiseAs: testGroup,
+    deviceName: deviceName,
+    mode: mode,
+  );
   await pumpEventQueue();
   return engine;
 }

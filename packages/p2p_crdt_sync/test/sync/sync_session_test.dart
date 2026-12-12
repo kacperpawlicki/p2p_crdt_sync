@@ -71,6 +71,15 @@ void main() {
       await a.syncAll();
     });
 
+    test('finishes calls made at the same time together', () async {
+      final a = SyncSession(pair.local, helloA, {
+        'notes': newDocument('notes', 1),
+      });
+      SyncSession(pair.remote, helloB, {'notes': newDocument('notes', 2)});
+
+      await Future.wait([a.syncAll(), a.syncAll()]);
+    });
+
     test('finishes when the sides have different documents', () async {
       final notesA = newDocument('notes', 1);
       final tasksB = newDocument('tasks', 2);

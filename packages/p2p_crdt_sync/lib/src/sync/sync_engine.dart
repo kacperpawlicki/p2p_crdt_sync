@@ -13,11 +13,13 @@ import '../io/transport/connection_failed_exception.dart';
 import '../io/transport/nearby_endpoint.dart';
 import '../io/transport/transport.dart';
 import '../io/transport/transport_id.dart';
+import 'api/nearby_peer.dart';
 import 'api/sync_document.dart';
 import 'delta_buffer.dart';
 import 'document_saver.dart';
 import 'document_sync.dart';
 import 'protocol/sync_message.dart';
+import 'sync_mode.dart';
 import 'sync_session.dart';
 
 /// Opens the documents of this device, saves every change to them and syncs
@@ -39,8 +41,11 @@ final class SyncEngine {
   final Map<NearbyEndpoint, int> _failedAttempts = {};
   final Map<NearbyEndpoint, Timer> _retryTimers = {};
   final _errors = StreamController<Object>.broadcast();
+  final _peersChanged = StreamController<void>.broadcast();
   Transport? _transport;
   HelloMessage? _hello;
+  SyncMode _mode = SyncMode.automatic;
+  Future<bool> Function(NearbyPeer peer)? _onSyncRequest;
   bool _closing = false;
 
   SyncEngine._(
@@ -83,20 +88,36 @@ final class SyncEngine {
   /// or a field that another device uses with another type.
   Stream<Object> get errors => _errors.stream;
 
+  List<NearbyPeer> get nearbyPeers {
+    final peers = <NearbyPeer>{};
+    for (final link in _links) {
+      final peer = link.nearbyPeer;
+      if (peer != null && !link.isDuplicate) peers.add(peer);
+    }
+    return peers.toList();
+  }
+
+  Stream<void> get peersChanged => _peersChanged.stream;
+
   /// The saved document under [documentId], or a new empty one. The same id
   /// always gives the same document.
   Future<SyncDocument> openDocument(String documentId) =>
       _documents[documentId] ??= _load(documentId);
 
   /// Starts syncing with nearby devices that advertise the same
-  /// [advertiseAs]. An engine is started only once.
+  /// [advertiseAs]. An engine is started only once. In the manual mode,
+  /// [onSyncRequest] may refuse a device, which is then disconnected.
   Future<void> start(
     Transport transport, {
     required TransportId advertiseAs,
     required String deviceName,
+    SyncMode mode = SyncMode.automatic,
+    Future<bool> Function(NearbyPeer peer)? onSyncRequest,
   }) async {
+    _onSyncRequest = onSyncRequest;
     _transport = transport;
     _hello = HelloMessage(_replica, deviceName);
+    _mode = mode;
     transport.nearby.listen((endpoint) {
       unawaited(_connectTo(endpoint));
     });
@@ -104,6 +125,26 @@ final class SyncEngine {
       _startSession(connection, null);
     });
     await transport.start(advertiseAs: advertiseAs);
+  }
+
+  /// With [live], later changes go to [peer] until [stopLiveSync].
+  Future<void> syncWith(NearbyPeer peer, {bool live = false}) async {
+    final link = _linkTo(peer);
+    if (link == null) throw const ConnectionClosedException();
+    if (live) link.live = true;
+    await link.session.syncAll();
+  }
+
+  void stopLiveSync(NearbyPeer peer) {
+    _linkTo(peer)?.live = false;
+  }
+
+  Future<void> syncNow() async {
+    final syncs = <Future<void>>[];
+    for (final peer in nearbyPeers) {
+      syncs.add(_syncUnlessGone(peer));
+    }
+    await Future.wait(syncs);
   }
 
   /// Stops syncing and waits until every change is saved.
@@ -122,6 +163,7 @@ final class SyncEngine {
     for (final changes in _changes) {
       await changes.close();
     }
+    await _peersChanged.close();
     await _errors.close();
   }
 
@@ -149,7 +191,7 @@ final class SyncEngine {
     );
     _openDocuments[documentId] = sync;
     for (final link in _links) {
-      link.session.syncDocument(documentId);
+      if (_syncsOnItsOwn(link)) link.session.syncDocument(documentId);
     }
     return SyncDocument(sync, changes.stream);
   }
@@ -168,10 +210,12 @@ final class SyncEngine {
         saver.save(document).catchError((Object error) => _report(error)),
       );
       for (final link in _links) {
-        link.session.pushChanges(documentId);
+        if (_syncsOnItsOwn(link)) link.session.pushChanges(documentId);
       }
     });
   }
+
+  bool _syncsOnItsOwn(_Link link) => _mode == SyncMode.automatic || link.live;
 
   Future<void> _connectTo(NearbyEndpoint endpoint) async {
     if (_connecting.contains(endpoint)) return;
@@ -187,7 +231,15 @@ final class SyncEngine {
 
   /// [endpoint] is set when this device opened the connection.
   void _startSession(Connection connection, NearbyEndpoint? endpoint) {
-    final session = SyncSession(connection, _hello!, _openDocuments);
+    final onSyncRequest = _onSyncRequest;
+    final session = SyncSession(
+      connection,
+      _hello!,
+      _openDocuments,
+      acceptSync: _mode == SyncMode.manual && onSyncRequest != null
+          ? (hello) => onSyncRequest(_nearbyPeerOf(hello))
+          : null,
+    );
     final link = _Link(connection, session, endpoint);
     _links.add(link);
     unawaited(_run(link));
@@ -196,9 +248,12 @@ final class SyncEngine {
   Future<void> _run(_Link link) async {
     final endpoint = link.endpoint;
     try {
-      link.peer = (await link.session.peer).replica;
+      final hello = await link.session.peer;
+      link.peer = hello.replica;
+      link.nearbyPeer = _nearbyPeerOf(hello);
       _closeDuplicateOf(link);
-      await link.session.syncAll();
+      _signalPeersChanged();
+      if (_mode == SyncMode.automatic) await link.session.syncAll();
       _failedAttempts.remove(endpoint);
       await link.connection.done;
     } on ConnectionClosedException {
@@ -207,6 +262,7 @@ final class SyncEngine {
       _report(error);
     } finally {
       _links.remove(link);
+      if (link.nearbyPeer != null) _signalPeersChanged();
       if (endpoint != null) {
         _connecting.remove(endpoint);
         if (!link.isDuplicate) _retryLater(endpoint);
@@ -243,6 +299,28 @@ final class SyncEngine {
   ReplicaId _opener(_Link link) =>
       link.endpoint != null ? _replica : link.peer!;
 
+  NearbyPeer _nearbyPeerOf(HelloMessage hello) =>
+      NearbyPeer(hello.replica.toString(), hello.deviceName);
+
+  _Link? _linkTo(NearbyPeer peer) {
+    for (final link in _links) {
+      if (link.nearbyPeer == peer && !link.isDuplicate) return link;
+    }
+    return null;
+  }
+
+  Future<void> _syncUnlessGone(NearbyPeer peer) async {
+    try {
+      await syncWith(peer);
+    } on ConnectionClosedException {
+      // The device left.
+    }
+  }
+
+  void _signalPeersChanged() {
+    if (!_peersChanged.isClosed) _peersChanged.add(null);
+  }
+
   void _report(Object error) {
     if (!_errors.isClosed) _errors.add(error);
   }
@@ -268,7 +346,10 @@ final class _Link {
   final SyncSession session;
   final NearbyEndpoint? endpoint;
   ReplicaId? peer;
+  NearbyPeer? nearbyPeer;
   bool isDuplicate = false;
+
+  bool live = false;
 
   _Link(this.connection, this.session, this.endpoint);
 }

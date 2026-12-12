@@ -17,8 +17,10 @@ export 'src/io/transport/in_memory_transport.dart'
 export 'src/io/transport/nearby_endpoint.dart' show NearbyEndpoint;
 export 'src/io/transport/transport.dart' show Transport;
 export 'src/io/transport/transport_id.dart' show TransportId;
+export 'src/sync/api/nearby_peer.dart' show NearbyPeer;
 export 'src/sync/api/sync_document.dart' show SyncDocument;
 export 'src/sync/api/sync_records.dart' show SyncRecords;
 export 'src/sync/api/sync_set.dart' show SyncSet;
 export 'src/sync/api/sync_value.dart' show SyncValue;
 export 'src/sync/sync_engine.dart' show SyncEngine;
+export 'src/sync/sync_mode.dart' show SyncMode;
