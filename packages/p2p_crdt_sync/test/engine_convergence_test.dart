@@ -68,7 +68,7 @@ final class Device {
         address: address,
         maxConnections: maxConnections,
       ),
-      advertiseAs: testGroup,
+      group: testGroup,
       deviceName: address,
     );
   }

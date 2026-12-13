@@ -4,6 +4,7 @@ import 'package:test/test.dart';
 void main() {
   test('two apps share a list through the public API alone', () async {
     final network = InMemoryNetwork();
+    final family = Group.create();
 
     Future<SyncEngine> startApp(String name) async {
       final engine = await SyncEngine.open(
@@ -15,7 +16,7 @@ void main() {
       await engine.openDocument('shopping');
       await engine.start(
         InMemoryTransport(network, address: name),
-        advertiseAs: const TransportId('family'),
+        group: family,
         deviceName: name,
       );
       return engine;

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:p2p_crdt_sync/src/io/security/group.dart';
 import 'package:p2p_crdt_sync/src/io/storage/in_memory_storage.dart';
 import 'package:p2p_crdt_sync/src/io/transport/connection.dart';
 import 'package:p2p_crdt_sync/src/io/transport/nearby_endpoint.dart';
@@ -10,7 +11,7 @@ import 'package:p2p_crdt_sync/src/sync/sync_engine.dart';
 import 'package:p2p_crdt_sync/src/sync/sync_mode.dart';
 import 'package:test/test.dart';
 
-const testGroup = TransportId('group');
+final testGroup = Group.create();
 
 /// An engine that waits for nothing and closes after the test.
 Future<SyncEngine> openTestEngine() async {
@@ -35,7 +36,7 @@ Future<SyncEngine> startedEngine(
   }
   await engine.start(
     transport,
-    advertiseAs: testGroup,
+    group: testGroup,
     deviceName: deviceName,
     mode: mode,
   );
@@ -47,11 +48,13 @@ Future<SyncEngine> startedEngine(
 final class CountingTransport implements Transport {
   final Transport _inner;
   final List<Connection> _open = [];
-  int sentMessages = 0;
+  final List<Uint8List> sentBytes = [];
 
   CountingTransport(this._inner);
 
   int get openConnections => _open.length;
+
+  int get sentMessages => sentBytes.length;
 
   @override
   int get maxMessageSize => _inner.maxMessageSize;
@@ -102,7 +105,7 @@ final class _CountedConnection implements Connection {
 
   @override
   Future<void> send(Uint8List message) {
-    _transport.sentMessages++;
+    _transport.sentBytes.add(message);
     return _inner.send(message);
   }
 

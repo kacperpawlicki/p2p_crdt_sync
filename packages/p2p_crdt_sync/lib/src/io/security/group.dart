@@ -1,10 +1,10 @@
 import 'dart:convert';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/dart.dart';
 
 import '../transport/transport_id.dart';
+import 'random_bytes.dart';
 
 /// Devices that sync with each other because they share a secret key.
 final class Group {
@@ -19,11 +19,7 @@ final class Group {
   Group._(this._id, this.key) : transportId = _transportIdOf(key);
 
   factory Group.create() {
-    final random = Random.secure();
-    return Group._(
-      _randomBytes(random, _idLength),
-      _randomBytes(random, _keyLength),
-    );
+    return Group._(secureRandomBytes(_idLength), secureRandomBytes(_keyLength));
   }
 
   /// Fails with a [FormatException] when [inviteCode] is not one.
@@ -52,14 +48,6 @@ final class Group {
       ..add(key);
     return base64Url.encode(bytes.takeBytes()).replaceAll('=', '');
   }
-}
-
-Uint8List _randomBytes(Random random, int length) {
-  final bytes = Uint8List(length);
-  for (var i = 0; i < length; i++) {
-    bytes[i] = random.nextInt(256);
-  }
-  return bytes;
 }
 
 // A one-way hash, so the advertised id tells nothing about the key.

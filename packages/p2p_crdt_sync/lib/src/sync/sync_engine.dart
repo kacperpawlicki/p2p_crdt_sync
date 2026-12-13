@@ -4,6 +4,8 @@ import '../data/change_tracking/replica_id.dart';
 import '../data/document/document.dart';
 import '../data/document/document_state.dart';
 import '../io/codec/document_codec.dart';
+import '../io/security/group.dart';
+import '../io/security/secure_channel.dart';
 import '../io/storage/saved_document.dart';
 import '../io/storage/saved_replica.dart';
 import '../io/storage/storage.dart';
@@ -12,7 +14,6 @@ import '../io/transport/connection_closed_exception.dart';
 import '../io/transport/connection_failed_exception.dart';
 import '../io/transport/nearby_endpoint.dart';
 import '../io/transport/transport.dart';
-import '../io/transport/transport_id.dart';
 import 'api/nearby_peer.dart';
 import 'api/sync_document.dart';
 import 'delta_buffer.dart';
@@ -43,6 +44,7 @@ final class SyncEngine {
   final _errors = StreamController<Object>.broadcast();
   final _peersChanged = StreamController<void>.broadcast();
   Transport? _transport;
+  Group? _group;
   HelloMessage? _hello;
   SyncMode _mode = SyncMode.automatic;
   Future<bool> Function(NearbyPeer peer)? _onSyncRequest;
@@ -104,27 +106,28 @@ final class SyncEngine {
   Future<SyncDocument> openDocument(String documentId) =>
       _documents[documentId] ??= _load(documentId);
 
-  /// Starts syncing with nearby devices that advertise the same
-  /// [advertiseAs]. An engine is started only once. In the manual mode,
-  /// [onSyncRequest] may refuse a device, which is then disconnected.
+  /// Starts syncing with nearby devices of [group]. An engine is started only
+  /// once. In the manual mode, [onSyncRequest] may refuse a device, which is
+  /// then disconnected.
   Future<void> start(
     Transport transport, {
-    required TransportId advertiseAs,
+    required Group group,
     required String deviceName,
     SyncMode mode = SyncMode.automatic,
     Future<bool> Function(NearbyPeer peer)? onSyncRequest,
   }) async {
     _onSyncRequest = onSyncRequest;
     _transport = transport;
+    _group = group;
     _hello = HelloMessage(_replica, deviceName);
     _mode = mode;
     transport.nearby.listen((endpoint) {
       unawaited(_connectTo(endpoint));
     });
     transport.incoming.listen((connection) {
-      _startSession(connection, null);
+      unawaited(_startSession(connection, null));
     });
-    await transport.start(advertiseAs: advertiseAs);
+    await transport.start(advertiseAs: group.transportId);
   }
 
   /// With [live], later changes go to [peer] until [stopLiveSync].
@@ -222,7 +225,7 @@ final class SyncEngine {
     _connecting.add(endpoint);
     try {
       final connection = await _transport!.connect(endpoint);
-      _startSession(connection, endpoint);
+      await _startSession(connection, endpoint);
     } on ConnectionFailedException {
       _connecting.remove(endpoint);
       _retryLater(endpoint);
@@ -230,17 +233,30 @@ final class SyncEngine {
   }
 
   /// [endpoint] is set when this device opened the connection.
-  void _startSession(Connection connection, NearbyEndpoint? endpoint) {
+  Future<void> _startSession(
+    Connection connection,
+    NearbyEndpoint? endpoint,
+  ) async {
+    final SecureChannel channel;
+    try {
+      channel = await SecureChannel.open(connection, _group!);
+    } on ConnectionClosedException {
+      if (endpoint != null) {
+        _connecting.remove(endpoint);
+        _retryLater(endpoint);
+      }
+      return;
+    }
     final onSyncRequest = _onSyncRequest;
     final session = SyncSession(
-      connection,
+      channel,
       _hello!,
       _openDocuments,
       acceptSync: _mode == SyncMode.manual && onSyncRequest != null
           ? (hello) => onSyncRequest(_nearbyPeerOf(hello))
           : null,
     );
-    final link = _Link(connection, session, endpoint);
+    final link = _Link(channel, session, endpoint);
     _links.add(link);
     unawaited(_run(link));
   }

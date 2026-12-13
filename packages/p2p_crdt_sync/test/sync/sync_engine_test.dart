@@ -1,12 +1,15 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:p2p_crdt_sync/src/data/document/field_type_conflict_exception.dart';
+import 'package:p2p_crdt_sync/src/io/security/group.dart';
 import 'package:p2p_crdt_sync/src/io/storage/in_memory_storage.dart';
 import 'package:p2p_crdt_sync/src/io/storage/storage.dart';
 import 'package:p2p_crdt_sync/src/io/transport/connection_closed_exception.dart';
 import 'package:p2p_crdt_sync/src/io/transport/in_memory_transport.dart';
+import 'package:p2p_crdt_sync/src/io/transport/nearby_endpoint.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport.dart';
 import 'package:p2p_crdt_sync/src/sync/api/nearby_peer.dart';
 import 'package:p2p_crdt_sync/src/sync/api/sync_document.dart';
@@ -90,12 +93,12 @@ void main() {
 
       await a.start(
         InMemoryTransport(network, address: 'a'),
-        advertiseAs: testGroup,
+        group: testGroup,
         deviceName: '',
       );
       await b.start(
         InMemoryTransport(network, address: 'b'),
-        advertiseAs: testGroup,
+        group: testGroup,
         deviceName: '',
       );
       await pumpEventQueue();
@@ -141,7 +144,7 @@ void main() {
     }
 
     Future<void> start(SyncEngine engine, Transport transport) =>
-        engine.start(transport, advertiseAs: testGroup, deviceName: 'device');
+        engine.start(transport, group: testGroup, deviceName: 'device');
 
     InMemoryTransport transportAt(String address) =>
         InMemoryTransport(network, address: address);
@@ -372,7 +375,7 @@ void main() {
       (await engine.openDocument('notes')).set<String>('tags').add(tag);
       await engine.start(
         InMemoryTransport(network, address: name),
-        advertiseAs: testGroup,
+        group: testGroup,
         deviceName: name,
         mode: SyncMode.manual,
         onSyncRequest: onSyncRequest,
@@ -513,7 +516,7 @@ void main() {
         (await engine.openDocument('notes')).set<String>('tags').add(name);
         await engine.start(
           InMemoryTransport(network, address: name),
-          advertiseAs: testGroup,
+          group: testGroup,
           deviceName: name,
           onSyncRequest: (peer) async {
             asked.add(peer.name);
@@ -536,6 +539,73 @@ void main() {
       await a.syncNow();
 
       expect(await tagsIn(a), {x});
+    });
+  });
+
+  group('SyncEngine security', () {
+    late InMemoryNetwork network;
+
+    setUp(() {
+      network = InMemoryNetwork();
+    });
+
+    bool containsBytes(List<int> bytes, List<int> part) {
+      for (var start = 0; start + part.length <= bytes.length; start++) {
+        var matches = true;
+        for (var i = 0; i < part.length && matches; i++) {
+          matches = bytes[start + i] == part[i];
+        }
+        if (matches) return true;
+      }
+      return false;
+    }
+
+    test('sends nothing readable to the transport', () async {
+      final transportA = CountingTransport(
+        InMemoryTransport(network, address: 'a'),
+      );
+      final a = await startedEngine(transportA, deviceName: 'secret phone');
+      final b = await startedEngine(InMemoryTransport(network, address: 'b'));
+
+      (await a.openDocument('notes')).set<String>('tags').add('secret note');
+      await pumpEventQueue();
+
+      expect(tagsOf(await b.openDocument('notes')), {'secret note'});
+      for (final message in transportA.sentBytes) {
+        expect(containsBytes(message, utf8.encode('secret note')), isFalse);
+        expect(containsBytes(message, utf8.encode('secret phone')), isFalse);
+      }
+    });
+
+    test('disconnects a device without the group key', () async {
+      final a = await startedEngine(InMemoryTransport(network, address: 'a'));
+      final errors = <Object>[];
+      a.errors.listen(errors.add);
+      final stranger = InMemoryTransport(network, address: 'stranger');
+      await stranger.start(advertiseAs: testGroup.transportId);
+
+      final connection = await stranger.connect(const NearbyEndpoint('a'));
+      await connection.send(Uint8List.fromList([1, ...List.filled(32, 7)]));
+      await connection.send(Uint8List.fromList(List.filled(40, 9)));
+
+      await expectLater(connection.done, completes);
+      expect(a.nearbyPeers, isEmpty);
+      expect(errors, isEmpty);
+    });
+
+    test('does not meet devices of another group', () async {
+      final a = await startedEngine(InMemoryTransport(network, address: 'a'));
+      final b = await openTestEngine();
+      (await b.openDocument('notes')).set<String>('tags').add(x);
+      await b.start(
+        InMemoryTransport(network, address: 'b'),
+        group: Group.create(),
+        deviceName: 'b',
+      );
+      await pumpEventQueue();
+
+      expect(a.nearbyPeers, isEmpty);
+      expect(tagsOf(await a.openDocument('notes')), isEmpty);
     });
   });
 }
