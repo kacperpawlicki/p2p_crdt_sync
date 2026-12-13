@@ -14,7 +14,6 @@ import 'field_type_conflict_exception.dart';
 /// The local copy of a document. Each operation changes the document at once
 /// and returns the change as a delta for other replicas, or `null` if nothing
 /// changes.
-
 final class Document {
   final ReplicaId replica;
 

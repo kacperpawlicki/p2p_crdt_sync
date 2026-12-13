@@ -11,7 +11,7 @@ import 'package:test/test.dart';
 import 'helpers/seeds.dart';
 import 'helpers/test_engines.dart';
 
-const _documentKey = 'document:list';
+const _documentKey = 'document:shopping';
 const _words = ['milk', 'bread', 'eggs'];
 
 /// The disk of a device as one engine sees it. After a crash, writes that
@@ -45,7 +45,7 @@ final class Device {
   final List<Object> errors = [];
   late CrashableStorage storage;
   late SyncEngine engine;
-  late SyncDocument list;
+  late SyncDocument document;
 
   Device(this.address);
 
@@ -61,7 +61,7 @@ final class Device {
       retryDelay: Duration.zero,
     );
     engine.errors.listen((error) => errors.add(error));
-    list = await engine.openDocument('list');
+    document = await engine.openDocument('shopping');
     await engine.start(
       InMemoryTransport(
         network,
@@ -73,7 +73,7 @@ final class Device {
     );
   }
 
-  /// Changes the list the way a user of an app would. Keys come from a few
+  /// Changes the document the way a user of an app would. Keys come from a few
   /// words, so that devices often change the same item, and values are
   /// varied, so that every change leaves a trace.
   void change(Random random) {
@@ -81,21 +81,23 @@ final class Device {
     final text = '$word ${random.nextInt(1000)}';
     switch (random.nextInt(6)) {
       case 0:
-        list.set<String>('tags').add(text);
+        document.set<String>('tags').add(text);
       case 1:
-        final tags = list.set<String>('tags').values.toList();
+        final tags = document.set<String>('tags').values.toList();
         if (tags.isNotEmpty) {
-          list.set<String>('tags').remove(tags[random.nextInt(tags.length)]);
+          document
+              .set<String>('tags')
+              .remove(tags[random.nextInt(tags.length)]);
         }
       case 2:
-        list.value<String>('title').set(text);
+        document.value<String>('title').write(text);
       case 3:
-        list.value<String>('title').clear();
+        document.value<String>('title').clear();
       case 4:
         final field = random.nextBool() ? 'name' : 'note';
-        list.records<String>('items').put(word, {field: text});
+        document.records<String>('items').put(word, {field: text});
       default:
-        list.records<String>('items').remove(word);
+        document.records<String>('items').remove(word);
     }
   }
 
@@ -118,9 +120,9 @@ bool sameSavedStates(List<Device> devices) {
   return true;
 }
 
-/// Devices change a shared list, restart, crash and meet over a network that
-/// breaks connections and delays messages. In the end they must hold the same
-/// list.
+/// Devices change a shared document, restart, crash and meet over a network
+/// that breaks connections and delays messages. In the end they must hold the
+/// same document.
 Future<void> runCase(Random random, Totals totals) async {
   final network = InMemoryNetwork.unreliable(
     random,

@@ -38,6 +38,8 @@ final class SyncEngine {
   final List<StreamController<void>> _changes = [];
   final Map<String, Timer> _batchTimers = {};
   final List<_Link> _links = [];
+  final Set<NearbyPeer> _livePeers = {};
+  final Map<NearbyPeer, Future<bool>> _consents = {};
   final Set<NearbyEndpoint> _connecting = {};
   final Map<NearbyEndpoint, int> _failedAttempts = {};
   final Map<NearbyEndpoint, Timer> _retryTimers = {};
@@ -86,8 +88,8 @@ final class SyncEngine {
     );
   }
 
-  /// Errors that no caller waits for, such as a failed save after a change,
-  /// or a field that another device uses with another type.
+  /// Errors of saving and syncing in the background, such as a failed save
+  /// after a change, or a field that another device uses with another type.
   Stream<Object> get errors => _errors.stream;
 
   List<NearbyPeer> get nearbyPeers {
@@ -108,7 +110,8 @@ final class SyncEngine {
 
   /// Starts syncing with nearby devices of [group]. An engine is started only
   /// once. In the manual mode, [onSyncRequest] may refuse a device, which is
-  /// then disconnected.
+  /// then disconnected. It is asked once about each device, and the answer
+  /// holds until [close] or until this device syncs with the other itself.
   Future<void> start(
     Transport transport, {
     required Group group,
@@ -130,16 +133,24 @@ final class SyncEngine {
     await transport.start(advertiseAs: group.transportId);
   }
 
-  /// With [live], later changes go to [peer] until [stopLiveSync].
+  /// With [live], later changes go to [peer] until [stopLiveSync], also after
+  /// the devices lose each other and meet again.
   Future<void> syncWith(NearbyPeer peer, {bool live = false}) async {
     final link = _linkTo(peer);
     if (link == null) throw const ConnectionClosedException();
-    if (live) link.live = true;
-    await link.session.syncAll();
+    _consents[peer] = Future.value(true);
+    final wasLive = _livePeers.contains(peer);
+    if (live) _livePeers.add(peer);
+    try {
+      await link.session.syncAll();
+    } catch (_) {
+      if (!wasLive) _livePeers.remove(peer);
+      rethrow;
+    }
   }
 
   void stopLiveSync(NearbyPeer peer) {
-    _linkTo(peer)?.live = false;
+    _livePeers.remove(peer);
   }
 
   Future<void> syncNow() async {
@@ -157,23 +168,38 @@ final class SyncEngine {
     for (final timer in [..._batchTimers.values, ..._retryTimers.values]) {
       timer.cancel();
     }
-    for (final opening in _documents.values) {
-      await opening;
+    for (final opening in _documents.values.toList()) {
+      try {
+        await opening;
+      } catch (_) {
+        // Whoever opened the document gets the error.
+      }
     }
+    final saves = <Future<void>>[];
     for (final sync in _openDocuments.values) {
-      await sync.save();
+      saves.add(sync.save());
     }
-    for (final changes in _changes) {
-      await changes.close();
+    try {
+      await Future.wait(saves);
+    } finally {
+      for (final changes in _changes) {
+        await changes.close();
+      }
+      await _peersChanged.close();
+      await _errors.close();
     }
-    await _peersChanged.close();
-    await _errors.close();
   }
 
   Future<SyncDocument> _load(String documentId) async {
     final key = 'document:$documentId';
-    final bytes = await _storage.read(key);
-    final saved = bytes == null ? null : decodeSavedDocument(bytes);
+    final SavedDocument? saved;
+    try {
+      saved = await _readDocument(key);
+    } catch (_) {
+      // The next call tries to open the document again.
+      unawaited(_documents.remove(documentId));
+      rethrow;
+    }
     final document = Document(
       _replica,
       state: saved?.state ?? DocumentState.empty,
@@ -199,6 +225,11 @@ final class SyncEngine {
     return SyncDocument(sync, changes.stream);
   }
 
+  Future<SavedDocument?> _readDocument(String key) async {
+    final bytes = await _storage.read(key);
+    return bytes == null ? null : decodeSavedDocument(bytes);
+  }
+
   /// Saves and sends the changes of a document once [_batchDelay] has
   /// passed since the first of them.
   void _gatherChange(
@@ -218,7 +249,8 @@ final class SyncEngine {
     });
   }
 
-  bool _syncsOnItsOwn(_Link link) => _mode == SyncMode.automatic || link.live;
+  bool _syncsOnItsOwn(_Link link) =>
+      _mode == SyncMode.automatic || _livePeers.contains(link.nearbyPeer);
 
   Future<void> _connectTo(NearbyEndpoint endpoint) async {
     if (_connecting.contains(endpoint)) return;
@@ -247,18 +279,29 @@ final class SyncEngine {
       }
       return;
     }
-    final onSyncRequest = _onSyncRequest;
     final session = SyncSession(
       channel,
       _hello!,
       _openDocuments,
-      acceptSync: _mode == SyncMode.manual && onSyncRequest != null
-          ? (hello) => onSyncRequest(_nearbyPeerOf(hello))
+      maxMessageSize: _transport!.maxMessageSize - SecureChannel.overhead,
+      onError: _report,
+      acceptSync: _mode == SyncMode.manual && _onSyncRequest != null
+          ? (hello) => _consentFor(_nearbyPeerOf(hello))
           : null,
     );
     final link = _Link(channel, session, endpoint);
     _links.add(link);
     unawaited(_run(link));
+  }
+
+  Future<bool> _consentFor(NearbyPeer peer) async {
+    try {
+      return await (_consents[peer] ??= _onSyncRequest!(peer));
+    } catch (_) {
+      // The next request asks again.
+      unawaited(_consents.remove(peer));
+      rethrow;
+    }
   }
 
   Future<void> _run(_Link link) async {
@@ -269,13 +312,11 @@ final class SyncEngine {
       link.nearbyPeer = _nearbyPeerOf(hello);
       _closeDuplicateOf(link);
       _signalPeersChanged();
-      if (_mode == SyncMode.automatic) await link.session.syncAll();
+      if (_syncsOnItsOwn(link)) await link.session.syncAll();
       _failedAttempts.remove(endpoint);
       await link.connection.done;
-    } on ConnectionClosedException {
-      // The connection ended.
-    } catch (error) {
-      _report(error);
+    } catch (_) {
+      // The session ended and reported the error, if there was one.
     } finally {
       _links.remove(link);
       if (link.nearbyPeer != null) _signalPeersChanged();
@@ -364,8 +405,6 @@ final class _Link {
   ReplicaId? peer;
   NearbyPeer? nearbyPeer;
   bool isDuplicate = false;
-
-  bool live = false;
 
   _Link(this.connection, this.session, this.endpoint);
 }

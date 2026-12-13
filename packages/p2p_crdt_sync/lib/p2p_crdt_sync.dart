@@ -23,5 +23,7 @@ export 'src/sync/api/sync_document.dart' show SyncDocument;
 export 'src/sync/api/sync_records.dart' show SyncRecords;
 export 'src/sync/api/sync_set.dart' show SyncSet;
 export 'src/sync/api/sync_value.dart' show SyncValue;
+export 'src/sync/document_too_large_exception.dart'
+    show DocumentTooLargeException;
 export 'src/sync/sync_engine.dart' show SyncEngine;
 export 'src/sync/sync_mode.dart' show SyncMode;

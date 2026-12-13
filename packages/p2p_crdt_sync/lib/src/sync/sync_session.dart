@@ -5,6 +5,7 @@ import '../data/change_tracking/dot_context.dart';
 import '../io/transport/connection.dart';
 import '../io/transport/connection_closed_exception.dart';
 import 'document_sync.dart';
+import 'document_too_large_exception.dart';
 import 'protocol/message_codec.dart';
 import 'protocol/sync_message.dart';
 
@@ -21,6 +22,9 @@ final class SyncSession {
   /// it sent, and what was sent to it.
   final Map<String, DotContext> _peerKnows = {};
 
+  final int? _maxMessageSize;
+  final void Function(Object error)? _onError;
+
   final Future<bool> Function(HelloMessage peer)? _acceptSync;
   final List<SummaryMessage> _waitingForConsent = [];
   bool _syncAllowed;
@@ -30,12 +34,17 @@ final class SyncSession {
   Completer<void>? _synced;
   Object? _error;
 
+  /// [onError] gets every error except the end of the connection.
   SyncSession(
     this._connection,
     HelloMessage hello,
     this._documents, {
+    int? maxMessageSize,
+    void Function(Object error)? onError,
     Future<bool> Function(HelloMessage peer)? acceptSync,
-  }) : _acceptSync = acceptSync,
+  }) : _maxMessageSize = maxMessageSize,
+       _onError = onError,
+       _acceptSync = acceptSync,
        _syncAllowed = acceptSync == null {
     // An error of the session reaches whoever waits for the peer or a sync.
     // When nobody waits yet, it must not count as unhandled.
@@ -164,26 +173,35 @@ final class SyncSession {
     String documentId, {
     required bool evenIfNothing,
   }) async {
-    final document = _documents[documentId];
-    final peerKnows = _peerKnows[documentId];
-    if (_error != null || document == null || peerKnows == null) {
-      if (evenIfNothing) {
-        await _send(DeltasMessage(documentId, const []));
-      }
+    final changes = _changesFor(documentId);
+    if (changes == null) {
+      if (evenIfNothing) await _send(DeltasMessage(documentId, const []));
       return;
     }
-    final changes = document.replyTo(SummaryMessage(documentId, peerKnows));
-    if (!evenIfNothing && _isEmpty(changes)) return;
     try {
       // The changes may hold own ones. They must be saved before they leave,
       // or a restart could give the same dot to another change.
-      await document.save();
+      await _documents[documentId]!.save();
     } catch (error) {
       _end(error);
       return;
     }
     _peerLearned(documentId, _contextOf(changes));
     await _send(changes);
+  }
+
+  /// What the peer does not have yet, or `null` when there is nothing to send.
+  SyncMessage? _changesFor(String documentId) {
+    final document = _documents[documentId];
+    final peerKnows = _peerKnows[documentId];
+    if (_error != null || document == null || peerKnows == null) return null;
+    final changes = document.replyTo(SummaryMessage(documentId, peerKnows));
+    if (_isEmpty(changes)) return null;
+    if (_isTooLarge(changes)) {
+      _onError?.call(DocumentTooLargeException(documentId));
+      return null;
+    }
+    return changes;
   }
 
   void _peerLearned(String documentId, DotContext context) {
@@ -210,6 +228,11 @@ final class SyncSession {
   bool _isEmpty(SyncMessage changes) =>
       changes is DeltasMessage && changes.deltas.isEmpty;
 
+  bool _isTooLarge(SyncMessage changes) {
+    final limit = _maxMessageSize;
+    return limit != null && encodeMessage(changes).length > limit;
+  }
+
   void _replied(String documentId) {
     _awaitingReply.remove(documentId);
     _completeIfSynced();
@@ -233,6 +256,7 @@ final class SyncSession {
   void _end(Object error) {
     if (_error != null) return;
     _error = error;
+    if (error is! ConnectionClosedException) _onError?.call(error);
     if (!_peer.isCompleted) {
       _peer.completeError(error);
     }

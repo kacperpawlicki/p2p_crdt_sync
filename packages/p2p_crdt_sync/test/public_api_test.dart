@@ -2,7 +2,7 @@ import 'package:p2p_crdt_sync/p2p_crdt_sync.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('two apps share a list through the public API alone', () async {
+  test('two apps share a document through the public API alone', () async {
     final network = InMemoryNetwork();
     final family = Group.create();
 
@@ -22,20 +22,23 @@ void main() {
       return engine;
     }
 
-    final listA = await (await startApp('a')).openDocument('shopping');
-    final listB = await (await startApp('b')).openDocument('shopping');
-    final changed = listB.changes.first;
+    final documentA = await (await startApp('a')).openDocument('shopping');
+    final documentB = await (await startApp('b')).openDocument('shopping');
+    final changed = documentB.changes.first;
 
-    listA.records<String>('items').put('p1', {'name': 'milk', 'bought': false});
-    listA.set<String>('tags').add('weekend');
-    listA.value<String>('title').set('Saturday');
-    await changed;
-
-    expect(listB.records<String>('items')['p1'], {
+    documentA.records<String>('items').put('p1', {
       'name': 'milk',
       'bought': false,
     });
-    expect(listB.set<String>('tags').values, {'weekend'});
-    expect(listB.value<String>('title').value, 'Saturday');
+    documentA.set<String>('tags').add('weekend');
+    documentA.value<String>('title').write('Saturday');
+    await changed;
+
+    expect(documentB.records<String>('items')['p1'], {
+      'name': 'milk',
+      'bought': false,
+    });
+    expect(documentB.set<String>('tags').values, {'weekend'});
+    expect(documentB.value<String>('title').value, 'Saturday');
   });
 }

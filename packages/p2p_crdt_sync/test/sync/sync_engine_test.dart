@@ -13,29 +13,15 @@ import 'package:p2p_crdt_sync/src/io/transport/nearby_endpoint.dart';
 import 'package:p2p_crdt_sync/src/io/transport/transport.dart';
 import 'package:p2p_crdt_sync/src/sync/api/nearby_peer.dart';
 import 'package:p2p_crdt_sync/src/sync/api/sync_document.dart';
+import 'package:p2p_crdt_sync/src/sync/document_too_large_exception.dart';
 import 'package:p2p_crdt_sync/src/sync/sync_engine.dart';
 import 'package:p2p_crdt_sync/src/sync/sync_mode.dart';
 import 'package:test/test.dart';
 
+import '../helpers/failing_storage.dart';
 import '../helpers/seeds.dart';
 import '../helpers/slow_storage.dart';
 import '../helpers/test_engines.dart';
-
-/// Saves the replica of the device but no document, as if the disk were full.
-final class FullDiskStorage implements Storage {
-  final _inner = InMemoryStorage();
-
-  @override
-  Future<Uint8List?> read(String key) => _inner.read(key);
-
-  @override
-  Future<void> write(String key, Uint8List bytes) async {
-    if (key.startsWith('document:')) {
-      throw const FileSystemException('Disk full');
-    }
-    await _inner.write(key, bytes);
-  }
-}
 
 Future<SyncEngine> openEngine(Storage storage) =>
     SyncEngine.open(storage, batchDelay: Duration.zero);
@@ -120,13 +106,60 @@ void main() {
     });
 
     test('reports a failed save in errors', () async {
-      final engine = await openEngine(FullDiskStorage());
+      final storage = FailingStorage();
+      final engine = await openEngine(storage);
       final notes = await engine.openDocument('notes');
+      storage.failingKeys.add('document:notes');
       final firstError = engine.errors.first;
 
       notes.set<String>('tags').add(x);
 
       expect(await firstError, isA<FileSystemException>());
+    });
+
+    test('close saves the other documents when one cannot be saved', () async {
+      final storage = FailingStorage();
+      final first = await openEngine(storage);
+      final a = await first.openDocument('a');
+      final b = await first.openDocument('b');
+      a.set<String>('tags').add(x);
+      b.set<String>('tags').add(x);
+
+      storage.failingKeys.add('document:a');
+      await expectLater(first.close(), throwsA(isA<FileSystemException>()));
+
+      final second = await openEngine(storage);
+      expect(tagsOf(await second.openDocument('b')), {x});
+    });
+
+    test('close saves the documents when another one fails to open', () async {
+      final storage = FailingStorage()..failingKeys.add('document:a');
+      final first = await openEngine(storage);
+      final b = await first.openDocument('b');
+      b.set<String>('tags').add(x);
+
+      final opening = expectLater(
+        first.openDocument('a'),
+        throwsA(isA<FileSystemException>()),
+      );
+      await first.close();
+      await opening;
+
+      final second = await openEngine(storage);
+      expect(tagsOf(await second.openDocument('b')), {x});
+    });
+
+    test('opens a document again after it failed to open', () async {
+      final storage = FailingStorage()..failingKeys.add('document:notes');
+      final engine = await openEngine(storage);
+      await expectLater(
+        engine.openDocument('notes'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      storage.failingKeys.clear();
+
+      expect(tagsOf(await engine.openDocument('notes')), isEmpty);
     });
   });
 
@@ -209,7 +242,7 @@ void main() {
     test('reports a field of another type in errors', () async {
       final a = await openTestEngine();
       final b = await openTestEngine();
-      (await a.openDocument('notes')).value<String>('title').set(x);
+      (await a.openDocument('notes')).value<String>('title').write(x);
       (await b.openDocument('notes')).set<String>('title').add(x);
       final firstError = Future.any([a.errors.first, b.errors.first]);
 
@@ -287,6 +320,36 @@ void main() {
       await pumpEventQueue();
 
       expect(tagsOf(notesC), {x});
+    });
+
+    test('keeps syncing when a document does not fit in a message', () async {
+      final a = await startedEngine(
+        InMemoryTransport(network, address: 'a', maxMessageSize: 300),
+        documentIds: ['notes', 'large'],
+      );
+      final b = await startedEngine(
+        transportAt('b'),
+        documentIds: ['notes', 'large'],
+      );
+      final errors = <Object>[];
+      a.errors.listen(errors.add);
+      final text = (await a.openDocument('large')).value<String>('text');
+
+      for (var length = 0; length <= 400; length += 10) {
+        text.write(x * length);
+        await pumpEventQueue();
+      }
+      (await a.openDocument('notes')).set<String>('tags').add(x);
+      await pumpEventQueue();
+
+      expect(errors, isNotEmpty);
+      expect(errors, everyElement(isA<DocumentTooLargeException>()));
+      expect(tagsOf(await b.openDocument('notes')), {x});
+
+      text.write('short');
+      await pumpEventQueue();
+      final received = await b.openDocument('large');
+      expect(received.value<String>('text').value, 'short');
     });
 
     test('syncs a document opened after connecting', () async {
@@ -369,12 +432,13 @@ void main() {
     Future<SyncEngine> manualEngine(
       String name,
       String tag, {
+      Transport? transport,
       Future<bool> Function(NearbyPeer peer)? onSyncRequest,
     }) async {
       final engine = await openTestEngine();
       (await engine.openDocument('notes')).set<String>('tags').add(tag);
       await engine.start(
-        InMemoryTransport(network, address: name),
+        transport ?? InMemoryTransport(network, address: name),
         group: testGroup,
         deviceName: name,
         mode: SyncMode.manual,
@@ -428,6 +492,61 @@ void main() {
       expect(await tagsIn(b), isNot(contains('after stop')));
     });
 
+    test('goes on syncing live after the connection breaks', () async {
+      final transportA = CountingTransport(
+        InMemoryTransport(network, address: 'a'),
+      );
+      final a = await manualEngine('a', 'from a', transport: transportA);
+      final b = await manualEngine('b', 'from b');
+      final notesA = await a.openDocument('notes');
+      await a.syncWith(a.nearbyPeers.single, live: true);
+
+      await transportA.breakConnections();
+      notesA.set<String>('tags').add('while apart');
+      await pumpEventQueue();
+      expect(await tagsIn(b), contains('while apart'));
+
+      notesA.set<String>('tags').add('together again');
+      await pumpEventQueue();
+      expect(await tagsIn(b), contains('together again'));
+    });
+
+    test('does not start syncing live with a device that refuses', () async {
+      var asked = 0;
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine(
+        'b',
+        'from b',
+        onSyncRequest: (_) async {
+          asked++;
+          return false;
+        },
+      );
+
+      await expectLater(
+        a.syncWith(a.nearbyPeers.single, live: true),
+        throwsA(isA<ConnectionClosedException>()),
+      );
+      await pumpEventQueue(times: 100);
+
+      expect(a.nearbyPeers, isNotEmpty);
+      expect(asked, 1);
+      expect(await tagsIn(b), {'from b'});
+    });
+
+    test('reports a live change of a field with another type', () async {
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine('b', 'from b');
+      // Reading the field is enough to settle its type on this device.
+      (await b.openDocument('notes')).value<String>('title').value;
+      final firstError = b.errors.first;
+
+      await a.syncWith(a.nearbyPeers.single, live: true);
+      (await a.openDocument('notes')).set<String>('title').add(x);
+
+      expect(await firstError, isA<FieldTypeConflictException>());
+    });
+
     test('syncs now with every device nearby', () async {
       final a = await manualEngine('a', 'from a');
       await manualEngine('b', 'from b');
@@ -451,9 +570,12 @@ void main() {
       expect(a.syncWith(peer), throwsA(isA<ConnectionClosedException>()));
     });
 
-    test('asks the app once before syncing with a device', () async {
+    test('asks the app once about a device that it accepts', () async {
       final asked = <String>[];
-      final a = await manualEngine('a', 'from a');
+      final transportA = CountingTransport(
+        InMemoryTransport(network, address: 'a'),
+      );
+      final a = await manualEngine('a', 'from a', transport: transportA);
       final b = await manualEngine(
         'b',
         'from b',
@@ -465,6 +587,9 @@ void main() {
 
       await a.syncWith(a.nearbyPeers.single);
       await a.syncWith(a.nearbyPeers.single);
+      await transportA.breakConnections();
+      await pumpEventQueue();
+      await a.syncWith(a.nearbyPeers.single);
       await pumpEventQueue();
 
       expect(asked, ['a']);
@@ -472,21 +597,79 @@ void main() {
     });
 
     test('disconnects a device that the app refuses', () async {
+      var asked = 0;
       final a = await manualEngine('a', 'from a');
       final b = await manualEngine(
         'b',
         'from b',
-        onSyncRequest: (_) async => false,
+        onSyncRequest: (_) async {
+          asked++;
+          return false;
+        },
       );
 
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          a.syncWith(a.nearbyPeers.single),
+          throwsA(isA<ConnectionClosedException>()),
+        );
+        await pumpEventQueue();
+      }
+
+      expect(asked, 1);
+      expect(await tagsIn(a), {'from a'});
+      expect(await tagsIn(b), {'from b'});
+    });
+
+    test('asks the app again after its answer failed', () async {
+      var asked = 0;
+      final a = await manualEngine('a', 'from a');
+      final b = await manualEngine(
+        'b',
+        'from b',
+        onSyncRequest: (_) async {
+          asked++;
+          if (asked == 1) throw StateError('no answer');
+          return true;
+        },
+      );
       await expectLater(
         a.syncWith(a.nearbyPeers.single),
         throwsA(isA<ConnectionClosedException>()),
       );
       await pumpEventQueue();
 
-      expect(await tagsIn(a), {'from a'});
-      expect(await tagsIn(b), {'from b'});
+      await a.syncWith(a.nearbyPeers.single);
+      await pumpEventQueue();
+
+      expect(asked, 2);
+      expect(await tagsIn(b), {'from a', 'from b'});
+    });
+
+    test('accepts a refused device after syncing with it itself', () async {
+      final transportA = CountingTransport(
+        InMemoryTransport(network, address: 'a'),
+      );
+      final a = await manualEngine('a', 'from a', transport: transportA);
+      final b = await manualEngine(
+        'b',
+        'from b',
+        onSyncRequest: (_) async => false,
+      );
+      await expectLater(
+        a.syncWith(a.nearbyPeers.single),
+        throwsA(isA<ConnectionClosedException>()),
+      );
+      await pumpEventQueue();
+
+      await b.syncWith(b.nearbyPeers.single);
+      await transportA.breakConnections();
+      await pumpEventQueue();
+      (await a.openDocument('notes')).set<String>('tags').add('later');
+      await a.syncWith(a.nearbyPeers.single);
+      await pumpEventQueue();
+
+      expect(await tagsIn(b), {'from a', 'from b', 'later'});
     });
 
     test('does not ask when this device started the exchange', () async {

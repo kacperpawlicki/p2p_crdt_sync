@@ -41,10 +41,10 @@ void main() {
   });
 
   group('SyncValue', () {
-    test('sets and clears the value', () {
+    test('writes and clears the value', () {
       final title = notes.value<String>('title');
 
-      title.set('a');
+      title.write('a');
       expect(title.value, 'a');
 
       title.clear();
@@ -52,7 +52,7 @@ void main() {
     });
 
     test('gives null for a value of another type', () {
-      notes.value<Object>('title').set(1);
+      notes.value<Object>('title').write(1);
 
       expect(notes.value<String>('title').value, isNull);
     });

@@ -12,9 +12,11 @@ import 'random_bytes.dart';
 /// A [Connection] that only devices of one [Group] can use: every message is
 /// encrypted with keys made from the group key.
 final class SecureChannel implements Connection {
+  /// How many bytes encryption adds to a message.
+  static const overhead = 16;
+
   static const _version = 1;
   static const _randomLength = 32;
-  static const _tagLength = 16;
   static final _aes = AesGcm.with256bits();
   static final _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 64);
 
@@ -128,10 +130,10 @@ final class SecureChannel implements Connection {
   }
 
   Future<Uint8List> _decrypt(Uint8List message) async {
-    if (message.length < _tagLength) {
+    if (message.length < overhead) {
       throw const FormatException('Too short');
     }
-    final split = message.length - _tagLength;
+    final split = message.length - overhead;
     final box = SecretBox(
       message.sublist(0, split),
       nonce: _nonce(_received),

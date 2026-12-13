@@ -32,6 +32,11 @@ final class DocumentSaver {
     try {
       await previous;
     } catch (_) {}
-    await _storage.write(_key, bytes);
+    try {
+      await _storage.write(_key, bytes);
+    } catch (_) {
+      _lastSavedState = null;
+      rethrow;
+    }
   }
 }

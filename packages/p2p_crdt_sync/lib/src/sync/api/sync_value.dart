@@ -1,7 +1,7 @@
 import '../../data/crdt/value.dart';
 import '../document_sync.dart';
 
-/// A field holding one value. When two devices set it at the same time, the
+/// A field holding one value. When two devices write it at the same time, the
 /// later change wins.
 final class SyncValue<T> {
   final DocumentSync _sync;
@@ -15,7 +15,7 @@ final class SyncValue<T> {
     return value is T ? value : null;
   }
 
-  void set(T value) {
+  void write(T value) {
     _sync.change(
       (document) => document.writeRegister(_name, Value.from(value)),
     );

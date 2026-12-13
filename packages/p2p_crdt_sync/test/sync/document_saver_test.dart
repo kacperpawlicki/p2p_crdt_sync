@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -8,6 +9,8 @@ import 'package:p2p_crdt_sync/src/io/storage/saved_document.dart';
 import 'package:p2p_crdt_sync/src/io/storage/storage.dart';
 import 'package:p2p_crdt_sync/src/sync/document_saver.dart';
 import 'package:test/test.dart';
+
+import '../helpers/failing_storage.dart';
 
 /// Takes a turn of the event loop to write and counts the writes running at
 /// the same time.
@@ -58,6 +61,23 @@ void main() {
       await saver.save(document);
 
       expect(storage.writes, hasLength(1));
+    });
+
+    test('saves the same state again after a failed save', () async {
+      final storage = FailingStorage()..failingKeys.add('doc');
+      final saver = DocumentSaver(storage, 'doc');
+      final document = Document(ReplicaId(1), wallClock: () => 1000);
+      document.addToSet('tags', IntValue(1));
+      await expectLater(
+        saver.save(document),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      storage.failingKeys.clear();
+      await saver.save(document);
+
+      final saved = decodeSavedDocument((await storage.read('doc'))!);
+      expect(saved.state, document.state);
     });
   });
 }

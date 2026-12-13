@@ -9,6 +9,7 @@ import 'package:p2p_crdt_sync/src/io/transport/connection_closed_exception.dart'
 import 'package:p2p_crdt_sync/src/io/transport/in_memory_transport.dart';
 import 'package:p2p_crdt_sync/src/sync/delta_buffer.dart';
 import 'package:p2p_crdt_sync/src/sync/document_sync.dart';
+import 'package:p2p_crdt_sync/src/sync/document_too_large_exception.dart';
 import 'package:p2p_crdt_sync/src/sync/protocol/message_codec.dart';
 import 'package:p2p_crdt_sync/src/sync/protocol/sync_message.dart';
 import 'package:p2p_crdt_sync/src/sync/sync_session.dart';
@@ -92,6 +93,35 @@ void main() {
 
       expect(notesA.document.setElements('items'), {StringValue('x')});
       expect(tasksB.document.setElements('items'), {StringValue('y')});
+    });
+
+    test('finishes when a document does not fit in one message', () async {
+      final notesA = newDocument('notes', 1);
+      final tasksA = newDocument('tasks', 1);
+      final notesB = newDocument('notes', 2);
+      final tasksB = newDocument('tasks', 2);
+      notesB.change(
+        (document) => document.addToSet('items', StringValue('x' * 300)),
+      );
+      tasksB.change((document) => document.addToSet('items', StringValue('y')));
+      final errors = <Object>[];
+      final a = SyncSession(pair.local, helloA, {
+        'notes': notesA,
+        'tasks': tasksA,
+      });
+      SyncSession(
+        pair.remote,
+        helloB,
+        {'notes': notesB, 'tasks': tasksB},
+        maxMessageSize: 200,
+        onError: errors.add,
+      );
+
+      await a.syncAll();
+
+      expect(notesA.document.setElements('items'), isEmpty);
+      expect(tasksA.document.state, tasksB.document.state);
+      expect(errors.single, isA<DocumentTooLargeException>());
     });
 
     test('ends on malformed data', () async {
