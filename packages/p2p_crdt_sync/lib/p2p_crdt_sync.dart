@@ -4,6 +4,7 @@ library;
 
 export 'src/data/document/field_type_conflict_exception.dart'
     show FieldTypeConflictException;
+export 'src/io/security/group.dart' show Group;
 export 'src/io/storage/file_storage.dart' show FileStorage;
 export 'src/io/storage/in_memory_storage.dart' show InMemoryStorage;
 export 'src/io/storage/storage.dart' show Storage;
