@@ -11,6 +11,8 @@ resolution: workspace
 dependencies:
   flutter:
     sdk: flutter
+  p2p_crdt_sync: ^0.0.1
+  p2p_crdt_sync_ble: ^0.0.1
 
 dev_dependencies:
   flutter_test:
