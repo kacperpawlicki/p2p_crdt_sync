@@ -408,6 +408,59 @@ void main() {
       expect(tagsOf(notesC), {x});
     });
 
+    test('leaves a connected device alone when it is found again', () async {
+      final transportA = CountingTransport(transportAt('a'));
+      final transportB = CountingTransport(transportAt('b'));
+      await startedEngine(transportA);
+      await startedEngine(transportB);
+      final attemptsA = transportA.attempts;
+      final attemptsB = transportB.attempts;
+
+      for (var i = 0; i < 10; i++) {
+        transportA.reportAgain();
+        transportB.reportAgain();
+        await pumpEventQueue();
+      }
+
+      expect(transportA.attempts, attemptsA);
+      expect(transportB.attempts, attemptsB);
+      expect(transportA.openConnections, 1);
+    });
+
+    test(
+      'waits before the next attempt when a device is found again',
+      () async {
+        await startedEngine(transportAt('a', maxConnections: 1));
+        await startedEngine(transportAt('b'));
+        final transportC = CountingTransport(transportAt('c'));
+        final c = await openEngine(InMemoryStorage());
+        await c.start(transportC, group: testGroup, deviceName: 'c');
+        await pumpEventQueue();
+        final attempts = transportC.attempts;
+
+        transportC.reportAgain();
+        await pumpEventQueue();
+
+        expect(transportC.attempts, attempts);
+        await c.close();
+      },
+    );
+
+    test('drops a device that connects and says nothing', () async {
+      final a = await SyncEngine.open(
+        InMemoryStorage(),
+        helloTimeout: const Duration(milliseconds: 10),
+      );
+      addTearDown(a.close);
+      await a.start(transportAt('a'), group: testGroup, deviceName: 'a');
+      final silent = transportAt('b');
+      await silent.start(advertiseAs: testGroup.transportId);
+
+      final connection = await silent.connect(await silent.nearby.first);
+
+      await connection.done.timeout(const Duration(seconds: 1));
+    });
+
     test('waits twice as long after each failure, up to a limit', () {
       Duration delayAfter(int failed) => retryDelay(
         failed,

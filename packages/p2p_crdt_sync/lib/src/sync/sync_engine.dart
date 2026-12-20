@@ -33,6 +33,7 @@ final class SyncEngine {
   final Duration _batchDelay;
   final Duration _retryDelay;
   final Duration _maxRetryDelay;
+  final Duration _helloTimeout;
   final Map<String, Future<SyncDocument>> _documents = {};
   final Map<String, DocumentSync> _openDocuments = {};
   final List<StreamController<void>> _changes = [];
@@ -41,6 +42,7 @@ final class SyncEngine {
   final Set<NearbyPeer> _livePeers = {};
   final Map<NearbyPeer, Future<bool>> _consents = {};
   final Set<NearbyEndpoint> _connecting = {};
+  final Map<NearbyEndpoint, ReplicaId> _peersAt = {};
   final Map<NearbyEndpoint, int> _failedAttempts = {};
   final Map<NearbyEndpoint, Timer> _retryTimers = {};
   final _errors = StreamController<Object>.broadcast();
@@ -58,18 +60,23 @@ final class SyncEngine {
     required Duration batchDelay,
     required Duration retryDelay,
     required Duration maxRetryDelay,
+    required Duration helloTimeout,
   }) : _batchDelay = batchDelay,
        _retryDelay = retryDelay,
-       _maxRetryDelay = maxRetryDelay;
+       _maxRetryDelay = maxRetryDelay,
+       _helloTimeout = helloTimeout;
 
   /// Changes are gathered for [batchDelay] before they are saved and sent
   /// together. A lost connection is tried again after [retryDelay], then
-  /// after twice as long each time, but at most after [maxRetryDelay].
+  /// after twice as long each time, but at most after [maxRetryDelay]. A
+  /// device that does not introduce itself within [helloTimeout] after
+  /// connecting is disconnected.
   static Future<SyncEngine> open(
     Storage storage, {
     Duration batchDelay = const Duration(milliseconds: 300),
     Duration retryDelay = const Duration(seconds: 1),
     Duration maxRetryDelay = const Duration(minutes: 1),
+    Duration helloTimeout = const Duration(seconds: 10),
   }) async {
     final saved = await storage.read(_replicaKey);
     final ReplicaId replica;
@@ -85,6 +92,7 @@ final class SyncEngine {
       batchDelay: batchDelay,
       retryDelay: retryDelay,
       maxRetryDelay: maxRetryDelay,
+      helloTimeout: helloTimeout,
     );
   }
 
@@ -253,7 +261,11 @@ final class SyncEngine {
       _mode == SyncMode.automatic || _livePeers.contains(link.nearbyPeer);
 
   Future<void> _connectTo(NearbyEndpoint endpoint) async {
-    if (_connecting.contains(endpoint)) return;
+    if (_connecting.contains(endpoint) ||
+        _retryTimers.containsKey(endpoint) ||
+        _isConnectedTo(_peersAt[endpoint])) {
+      return;
+    }
     _connecting.add(endpoint);
     try {
       final connection = await _transport!.connect(endpoint);
@@ -264,15 +276,21 @@ final class SyncEngine {
     }
   }
 
+  bool _isConnectedTo(ReplicaId? peer) =>
+      peer != null && _links.any((link) => link.peer == peer);
+
   /// [endpoint] is set when this device opened the connection.
   Future<void> _startSession(
     Connection connection,
     NearbyEndpoint? endpoint,
   ) async {
+    // Otherwise a device that stays silent holds the connection for good.
+    final helloTimer = Timer(_helloTimeout, () => connection.close());
     final SecureChannel channel;
     try {
       channel = await SecureChannel.open(connection, _group!);
     } on ConnectionClosedException {
+      helloTimer.cancel();
       if (endpoint != null) {
         _connecting.remove(endpoint);
         _retryLater(endpoint);
@@ -291,7 +309,7 @@ final class SyncEngine {
     );
     final link = _Link(channel, session, endpoint);
     _links.add(link);
-    unawaited(_run(link));
+    unawaited(_run(link, helloTimer));
   }
 
   Future<bool> _consentFor(NearbyPeer peer) async {
@@ -304,12 +322,14 @@ final class SyncEngine {
     }
   }
 
-  Future<void> _run(_Link link) async {
+  Future<void> _run(_Link link, Timer helloTimer) async {
     final endpoint = link.endpoint;
     try {
       final hello = await link.session.peer;
+      helloTimer.cancel();
       link.peer = hello.replica;
       link.nearbyPeer = _nearbyPeerOf(hello);
+      if (endpoint != null) _peersAt[endpoint] = hello.replica;
       _closeDuplicateOf(link);
       _signalPeersChanged();
       if (_syncsOnItsOwn(link)) await link.session.syncAll();
@@ -318,6 +338,7 @@ final class SyncEngine {
     } catch (_) {
       // The session ended and reported the error, if there was one.
     } finally {
+      helloTimer.cancel();
       _links.remove(link);
       if (link.nearbyPeer != null) _signalPeersChanged();
       if (endpoint != null) {

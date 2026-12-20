@@ -9,8 +9,10 @@ environment:
 resolution: workspace
 
 dependencies:
+  bluetooth_low_energy: ^6.2.1
   flutter:
     sdk: flutter
+  p2p_crdt_sync: ^0.0.1
 
 dev_dependencies:
   flutter_test:

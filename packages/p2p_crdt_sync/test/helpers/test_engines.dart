@@ -47,10 +47,18 @@ Future<SyncEngine> startedEngine(
 /// Counts the open connections of a transport and the messages it sends.
 final class CountingTransport implements Transport {
   final Transport _inner;
+  final _nearby = StreamController<NearbyEndpoint>();
+  final List<NearbyEndpoint> _found = [];
   final List<Connection> _open = [];
   final List<Uint8List> sentBytes = [];
+  int attempts = 0;
 
-  CountingTransport(this._inner);
+  CountingTransport(this._inner) {
+    _inner.nearby.listen((endpoint) {
+      _found.add(endpoint);
+      _nearby.add(endpoint);
+    });
+  }
 
   int get openConnections => _open.length;
 
@@ -60,7 +68,7 @@ final class CountingTransport implements Transport {
   int get maxMessageSize => _inner.maxMessageSize;
 
   @override
-  Stream<NearbyEndpoint> get nearby => _inner.nearby;
+  Stream<NearbyEndpoint> get nearby => _nearby.stream;
 
   @override
   Stream<Connection> get incoming =>
@@ -71,11 +79,20 @@ final class CountingTransport implements Transport {
       _inner.start(advertiseAs: advertiseAs);
 
   @override
-  Future<Connection> connect(NearbyEndpoint endpoint) async =>
-      _counted(await _inner.connect(endpoint));
+  Future<Connection> connect(NearbyEndpoint endpoint) async {
+    attempts++;
+    return _counted(await _inner.connect(endpoint));
+  }
 
   @override
   Future<void> stop() => _inner.stop();
+
+  /// Reports every found device once more, as a Bluetooth scan keeps doing.
+  void reportAgain() {
+    for (final endpoint in _found) {
+      _nearby.add(endpoint);
+    }
+  }
 
   /// Breaks every open connection, as if the devices went out of range.
   Future<void> breakConnections() async {
